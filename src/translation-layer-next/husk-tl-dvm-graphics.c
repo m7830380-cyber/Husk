@@ -724,11 +724,14 @@ static void draw_text(gcanvas *v, jobj *s, int start, int end, float x, float y,
         } else {
             /* Android's glyph rasteriser (FreeType hinting + Skia's text contrast) gives stems more ink than
                CoreText does on iOS, where text otherwise looks thin: darken stems with a thin outline in the
-               fill colour, about 0.6 device px at body sizes, tapering off for large text as FreeType does */
+               fill colour. It is a share of the em, as stems are, so text has the same weight at every resolution
+               (a fixed 0.6 px made 3x text thinner than 2x): 2.2% of the em up to 60 px, down to 1% at 160 px and up,
+               as FreeType's darkening tapers off for large text */
             CGSize d = CGContextConvertSizeToDeviceSpace(c, CGSizeMake(1, 0));
             float scale = (float)hypot(d.width, d.height); if (scale <= 0) scale = 1;
-            float tsd = pf(p, P_TEXTSIZE) * scale, dark = tsd <= 36 ? 0.6f : tsd >= 96 ? 0.25f : 0.6f - (tsd - 36) * (0.35f / 60);
-            if (dark > tsd / 30) dark = tsd / 30;
+            float tsd = pf(p, P_TEXTSIZE) * scale;
+            float k = tsd <= 60 ? 0.022f : tsd >= 160 ? 0.010f : 0.022f - (tsd - 60) * (0.012f / 100);
+            float dark = tsd * k;
             if (dark > 0.05f) {
                 CGContextSetLineWidth(c, dark / scale);
                 CGContextSetLineJoin(c, kCGLineJoinRound);

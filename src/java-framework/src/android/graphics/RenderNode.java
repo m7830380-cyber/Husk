@@ -67,7 +67,15 @@ public final class RenderNode {
         int save = c.save();
         c.translate(mLeft, mTop);
         if (!hasIdentityMatrix()) { Matrix m = new Matrix(); getMatrix(m); c.concat(m); }
+        // Android's node clips to its bounds, and to its outline when asked (a rounded card, a pill): the picture may be bigger
+        // than the node when it was recorded at another size
+        if (mClipToBounds && (getWidth() > 0 || getHeight() > 0)) c.clipRect(0, 0, getWidth(), getHeight());
         if (mClipRect != null) c.clipRect(mClipRect);
+        if (mClipToOutline && mOutline != null && !mOutline.isEmpty()) {
+            if (mOutline.mPath != null) c.clipPath(mOutline.mPath);
+            else if (mOutline.mRadius > 0) { Path r = new Path(); r.addRoundRect(new RectF(mOutline.mRect), mOutline.mRadius, mOutline.mRadius, Path.Direction.CW); c.clipPath(r); }
+            else c.clipRect(mOutline.mRect);
+        }
         Paint p = null;
         if (mAlpha < 1f || mLayerPaint != null) {
             p = mLayerPaint != null ? new Paint(mLayerPaint) : new Paint();
@@ -165,7 +173,7 @@ public final class RenderNode {
     public boolean getClipToBounds() { return mClipToBounds; }
     public boolean setClipToOutline(boolean b) { mClipToOutline = b; return true; }
     public boolean getClipToOutline() { return mClipToOutline; }
-    public boolean setOutline(Outline o) { mOutline = o; return true; }
+    public boolean setOutline(Outline o) { mOutline = o == null ? null : new Outline(o); return true; }
     public boolean setClipRect(Rect r) { mClipRect = r == null ? null : new Rect(r); return true; }
     public boolean setRevealClip(boolean shouldClip, float x, float y, float radius) { return true; }
     public boolean setUseCompositingLayer(boolean forceToLayer, Paint paint) { mCompositing = forceToLayer; mLayerPaint = paint; return true; }
