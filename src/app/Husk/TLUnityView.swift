@@ -75,11 +75,14 @@ final class TLUnityUIView: UIView, UIKeyInput {
         isMultipleTouchEnabled = true
         // Two pixels per point unless the game's settings say otherwise: sharp enough, and a third of the pixels a 3x phone would
         // ask the game for -- a 3D game is limited by fill rate, and ANGLE's translation costs on top.
-        contentScaleFactor = scale
+        // An Android app's own views (the Java runtime) are text and lines, not a 3D scene: drawn at 2x and stretched to a 3x
+        // screen its text comes out soft and thin. The default there is the screen's own pixels; Low and Medium still apply.
+        let pixels = engine == .java && scale == 2 ? max(scale, UIScreen.main.scale) : scale
+        contentScaleFactor = pixels
         if let metal = layer as? CAMetalLayer {
             metal.pixelFormat = .bgra8Unorm
             metal.framebufferOnly = true
-            metal.contentsScale = scale
+            metal.contentsScale = pixels
             metal.isOpaque = true
         }
         let threeFingers = UITapGestureRecognizer(target: self, action: #selector(threeFingerTapped))
