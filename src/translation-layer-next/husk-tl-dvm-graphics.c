@@ -13,10 +13,12 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
 #include <CoreText/CoreText.h>
+#include <Accelerate/Accelerate.h>
 #include <ImageIO/ImageIO.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -390,6 +392,7 @@ typedef struct gcanvas {
     CGAffineTransform base;         /* the flip: Android's identity */
     int depth;                      /* Android's save count - 1 */
     uint64_t layer_bits[4];         /* which save levels are layers (end a transparency layer on restore) */
+    struct grec *rec;               /* a RenderNode's or Picture's recording: no context, the calls are kept (see display lists) */
 } gcanvas;
 
 static gcanvas *cv_new(gbitmap *b)
@@ -703,11 +706,9 @@ static float line_width(CTLineRef line, const int32_t *p)
     return (float)CTLineGetTypographicBounds(line, NULL, NULL, NULL) * (pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1);
 }
 
-static void draw_text(gcanvas *v, jobj *s, int start, int end, float x, float y, const int32_t *p, gface *g, gshader *sh)
+/* a line laid out (make_line), drawn: a recording keeps the line, so text is shaped once however often it is replayed */
+static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_t *p, gshader *sh)
 {
-    CFStringRef str = cfstr(s, start, end);
-    CTLineRef line = make_line(str, p, g);
-    CFRelease(str);
     float w = line_width(line, p);
     if (p[P_ALIGN] == 1) x -= w / 2;
     else if (p[P_ALIGN] == 2) x -= w;
@@ -760,7 +761,6 @@ static void draw_text(gcanvas *v, jobj *s, int start, int end, float x, float y,
         struct text_clip tcl = { line, x, y };
         paint_end_clip(c, p, layered, area, clip_text, &tcl);
     }
-    CFRelease(line);
 }
 
 /* ================================================================== the natives (husk.Gfx) */
@@ -927,16 +927,552 @@ NAT(G_bmCopy)
     return true;
 }
 
+/* ================================================================== display lists (RenderNode, Picture) */
+/*
+ * Android records what a RenderNode's (or a Picture's) canvas draws and replays it each time the node is drawn; so does Husk. A
+ * recording canvas keeps the calls, with copies of what they use -- the paint, the shader as it was, the path as a CGPath, the
+ * text laid out, the bitmap's pixels as they were -- and tracks the matrix and the clip, so that getMatrix, getClipBounds and
+ * quickReject answer as on Android. Recording is cheap; the drawing happens where the node is drawn, and only what falls in the
+ * clip there is drawn (a blur source the size of the screen, drawn under a small piece of glass, costs that piece).
+ *
+ * A node drawn in another's recording is kept by reference: its properties and content when the outer one is drawn are what
+ * show, as on Android. A node's RenderEffect (blur, colour filter, offset, and chains of them) is applied to its content drawn
+ * in a layer of the node's own size, as HWUI does (so a node recorded small and drawn scaled up is blurred small, as apps that
+ * downsample their blur sources expect).
+ */
+typedef struct gnode gnode;
+typedef struct geffect geffect;
+enum { DL_SAVE, DL_LAYER, DL_RESTORE, DL_RESTORETO, DL_MATRIX, DL_CLIPRECT, DL_CLIPPATH, DL_COLOR, DL_RECT, DL_PATH, DL_IMAGE, DL_IMAGEM, DL_TEXT, DL_NODE };
+typedef struct dlop {
+    uint8_t kind, flag;
+    int32_t i, j;
+    float f[8];
+    CGRect bb;                      /* what a draw may touch, in its own coordinates; CGRectNull: anywhere */
+    gshader *sh;
+    CGPathRef path;
+    CGImageRef img;
+    CTLineRef line;
+    gnode *node;
+    int32_t p[P_COUNT];             /* the paint, for the draws */
+} dlop;
+typedef struct gdl { dlop *ops; int n, cap; } gdl;
+
+enum { FX_BLUR, FX_CMATRIX, FX_CMODE, FX_OFFSET, FX_CHAIN, FX_NONE };
+struct geffect {
+    atomic_int refs;
+    int kind;
+    float a, b;                     /* the blur's radii, the offset */
+    int tile, color, mode;
+    float cm[20];
+    geffect *in, *in2;              /* the input (applied first); a chain's outer (in) and inner (in2) */
+};
+
+struct gnode {
+    atomic_int refs;
+    gdl *dl;
+    float l, t, w, h;
+    CGAffineTransform m;            /* translation, scale, rotation about the pivot, the animation matrix */
+    bool ident, clip_bounds, has_clip;
+    CGRect clip;
+    float alpha;
+    CGPathRef outline;              /* clipped to when clipToOutline */
+    int layer_alpha, layer_mode;    /* the layer paint's */
+    geffect *fx;
+    gbitmap *fx_bm;                 /* the layer the effect is applied in, kept from frame to frame */
+    int drawing;                    /* a node drawn inside itself stops there */
+};
+
+typedef struct grec {
+    gnode *node;
+    gdl *dl;
+    int depth;
+    CGAffineTransform m;            /* the matrix, and the clip's bounds in the recording's coordinates */
+    CGRect clip;
+    struct { CGAffineTransform m; CGRect clip; } *st;
+    int stcap;
+} grec;
+
+static void shader_free(gshader *s)
+{
+    if (!s) return;
+    if (s->grad) CGGradientRelease(s->grad);
+    if (s->image) CGImageRelease(s->image);
+    free(s->colors); free(s->pos); free(s);
+}
+/* the shader as it is now: a recording keeps it so, whatever is done to the Java one later (a new local matrix each frame) */
+static gshader *shader_copy(const gshader *s)
+{
+    if (!s) return NULL;
+    gshader *c = malloc(sizeof(*c));
+    *c = *s;
+    if (c->grad) CGGradientRetain(c->grad);
+    if (c->image) CGImageRetain(c->image);
+    if (s->colors && s->ncolors > 0) { c->colors = malloc(sizeof(uint32_t) * (size_t)s->ncolors); memcpy(c->colors, s->colors, sizeof(uint32_t) * (size_t)s->ncolors); }
+    else c->colors = NULL;
+    if (s->pos && s->ncolors > 0) { c->pos = malloc(sizeof(float) * (size_t)s->ncolors); memcpy(c->pos, s->pos, sizeof(float) * (size_t)s->ncolors); }
+    else c->pos = NULL;
+    return c;
+}
+
+static void fx_unref(geffect *e)
+{
+    if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
+    fx_unref(e->in); fx_unref(e->in2);
+    free(e);
+}
+static geffect *fx_ref(geffect *e) { if (e) atomic_fetch_add(&e->refs, 1); return e; }
+
+static void dl_free(gdl *d);
+static void node_unref(gnode *n)
+{
+    if (!n || atomic_fetch_sub(&n->refs, 1) != 1) return;
+    dl_free(n->dl);
+    if (n->outline) CGPathRelease(n->outline);
+    fx_unref(n->fx);
+    bm_free(n->fx_bm);
+    free(n);
+}
+static gnode *node_ref(gnode *n) { if (n) atomic_fetch_add(&n->refs, 1); return n; }
+static gnode *node_new(void)
+{
+    gnode *n = calloc(1, sizeof(*n));
+    atomic_init(&n->refs, 1);
+    n->m = CGAffineTransformIdentity; n->ident = true; n->alpha = 1; n->layer_alpha = 255; n->layer_mode = 3;
+    return n;
+}
+
+static void dl_free(gdl *d)
+{
+    if (!d) return;
+    for (int k = 0; k < d->n; k++) {
+        dlop *o = &d->ops[k];
+        shader_free(o->sh);
+        if (o->path) CGPathRelease(o->path);
+        if (o->img) CGImageRelease(o->img);
+        if (o->line) CFRelease(o->line);
+        node_unref(o->node);
+    }
+    free(d->ops);
+    free(d);
+}
+static dlop *dl_add(grec *r, int kind)
+{
+    gdl *d = r->dl;
+    if (d->n == d->cap) {
+        int cap = d->cap ? d->cap * 2 : 64;
+        dlop *ops = realloc(d->ops, sizeof(dlop) * (size_t)cap);
+        if (!ops) return NULL;
+        d->ops = ops; d->cap = cap;
+    }
+    dlop *o = &d->ops[d->n++];
+    memset(o, 0, offsetof(dlop, p));
+    o->kind = (uint8_t)kind;
+    o->bb = CGRectNull;
+    return o;
+}
+static void rec_push(grec *r)
+{
+    if (r->depth >= r->stcap) {
+        int cap = r->stcap ? r->stcap * 2 : 16;
+        void *st = realloc(r->st, sizeof(*r->st) * (size_t)cap);
+        if (!st) return;
+        r->st = st; r->stcap = cap;
+    }
+    r->st[r->depth].m = r->m; r->st[r->depth].clip = r->clip;
+    r->depth++;
+}
+static void rec_pop(grec *r)
+{
+    if (r->depth <= 0) return;
+    r->depth--;
+    r->m = r->st[r->depth].m; r->clip = r->st[r->depth].clip;
+}
+/* the clip's bounds in the current coordinates, as CGContextGetClipBoundingBox gives them for a context */
+static CGRect rec_local_clip(grec *r)
+{
+    if (CGRectIsNull(r->clip) || CGRectIsEmpty(r->clip)) return CGRectZero;
+    double det = r->m.a * r->m.d - r->m.b * r->m.c;
+    if (fabs(det) < 1e-12) return CGRectZero;
+    return CGRectApplyAffineTransform(r->clip, CGAffineTransformInvert(r->m));
+}
+static void rec_clip(grec *r, CGRect local)
+{
+    CGRect d = CGRectApplyAffineTransform(CGRectStandardize(local), r->m);
+    r->clip = CGRectIntersection(r->clip, d);
+    if (CGRectIsNull(r->clip)) r->clip = CGRectZero;
+}
+static void rec_free(grec *r)
+{
+    if (!r) return;
+    dl_free(r->dl);
+    node_unref(r->node);
+    free(r->st);
+    free(r);
+}
+
+/* what a draw with this paint may touch beyond its geometry: the stroke, the miter, the shadow */
+static CGRect paint_bounds(CGRect r, const int32_t *p)
+{
+    float s = 1;
+    if (p[P_STYLE] != 0) s += pf(p, P_STROKE) / 2 * (p[P_JOIN] == 0 ? fmaxf(pf(p, P_MITER), 1) : 1) + pf(p, P_STROKE);
+    r = CGRectInset(CGRectStandardize(r), -s, -s);
+    if (pf(p, P_SHRAD) > 0) {
+        float k = pf(p, P_SHRAD) * 3 + 1;
+        CGRect sr = CGRectInset(CGRectOffset(r, pf(p, P_SHDX), pf(p, P_SHDY)), -k, -k);
+        r = CGRectUnion(r, sr);
+    }
+    return r;
+}
+
+/* ---- the canvas operations, on a context (also what a recording replays) */
+static void ex_matrix(gcanvas *v, const float *m, bool set)
+{
+    CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
+    if (set) {
+        CGAffineTransform cur = CGContextGetCTM(v->c);
+        CGContextConcatCTM(v->c, CGAffineTransformInvert(cur));
+        CGContextConcatCTM(v->c, CGAffineTransformConcat(t, v->base));
+    } else CGContextConcatCTM(v->c, t);
+}
+static bool ex_clip_rect(gcanvas *v, CGRect r, int op)
+{
+    if (op == 0) {
+        CGRect all = CGContextGetClipBoundingBox(v->c);
+        CGContextAddRect(v->c, CGRectInset(all, -1, -1));
+        CGContextAddRect(v->c, r);
+        CGContextEOClip(v->c);
+    } else CGContextClipToRect(v->c, r);
+    return !CGRectIsEmpty(CGContextGetClipBoundingBox(v->c));
+}
+static bool ex_clip_path(gcanvas *v, CGPathRef p, bool even_odd, int op)
+{
+    if (op == 0) {
+        CGRect all = CGContextGetClipBoundingBox(v->c);
+        CGContextAddRect(v->c, CGRectInset(all, -1, -1));
+        CGContextAddPath(v->c, p);
+        CGContextEOClip(v->c);
+    } else {
+        CGContextAddPath(v->c, p);
+        if (even_odd) CGContextEOClip(v->c); else CGContextClip(v->c);
+    }
+    return !CGRectIsEmpty(CGContextGetClipBoundingBox(v->c));
+}
+static void ex_color(gcanvas *v, uint32_t color, int mode)
+{
+    CGContextRef c = v->c;
+    CGContextSaveGState(c);
+    CGRect all = CGContextGetClipBoundingBox(c);
+    if (mode == 0) CGContextClearRect(c, all);
+    else {
+        CGColorRef col = color_of(color, 1);
+        CGContextSetFillColorWithColor(c, col);
+        CGColorRelease(col);
+        CGContextSetBlendMode(c, blend_of(mode));
+        CGContextFillRect(c, all);
+    }
+    CGContextRestoreGState(c);
+}
+static void ex_rect(gcanvas *v, CGRect r, const int32_t *p, gshader *sh)
+{
+    if (!sh && p[P_STYLE] == 0 && p[P_CFMODE] < 0 && pf(p, P_SHRAD) <= 0 && p[P_XFER] == 3) {
+        /* the common case, without a path */
+        CGContextSaveGState(v->c);
+        CGColorRef cc = color_of((uint32_t)p[P_COLOR], 1);
+        CGContextSetFillColorWithColor(v->c, cc);
+        CGColorRelease(cc);
+        CGContextSetShouldAntialias(v->c, (p[P_FLAGS] & PF_AA) != 0);
+        CGContextFillRect(v->c, r);
+        CGContextRestoreGState(v->c);
+        return;
+    }
+    CGPathRef path = CGPathCreateWithRect(r, NULL);
+    draw_path(v->c, path, p, sh, false);
+    CGPathRelease(path);
+}
+/* q: the paint, with PF_FILTER set when there was none */
+static void ex_image(gcanvas *v, CGImageRef full, float sl, float st, float sr, float sb, float dl, float dt, float dr, float db, const int32_t *q)
+{
+    float bw = (float)CGImageGetWidth(full), bh = (float)CGImageGetHeight(full);
+    bool whole = sl == 0 && st == 0 && sr == bw && sb == bh;
+    CGImageRef img = whole ? full : CGImageCreateWithImageInRect(full, CGRectMake(sl, st, sr - sl, sb - st));
+    CGContextRef c = v->c;
+    bool layered;
+    if (img && paint_begin(c, q, &layered)) {
+        CGContextSetFillColorWithColor(c, CGColorGetConstantColor(kCGColorBlack));
+        CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
+        CGContextSaveGState(c);
+        CGContextTranslateCTM(c, dl, db); CGContextScaleCTM(c, 1, -1);
+        CGContextDrawImage(c, CGRectMake(0, 0, dr - dl, db - dt), img);
+        CGContextRestoreGState(c);
+        struct image_clip icl = { img, CGAffineTransformMake(1, 0, 0, -1, dl, db), CGRectMake(0, 0, dr - dl, db - dt) };
+        paint_end_clip(c, q, layered, CGRectMake(dl, dt, dr - dl, db - dt), clip_image, &icl);
+    }
+    if (img && !whole) CGImageRelease(img);
+}
+static void ex_image_m(gcanvas *v, CGImageRef img, const float *m, const int32_t *q)
+{
+    float bw = (float)CGImageGetWidth(img), bh = (float)CGImageGetHeight(img);
+    CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
+    CGContextRef c = v->c;
+    bool layered;
+    if (paint_begin(c, q, &layered)) {
+        CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
+        CGContextSaveGState(c);
+        CGContextConcatCTM(c, t);
+        CGContextTranslateCTM(c, 0, bh); CGContextScaleCTM(c, 1, -1);
+        CGContextDrawImage(c, CGRectMake(0, 0, bw, bh), img);
+        CGContextRestoreGState(c);
+        struct image_clip icl = { img, CGAffineTransformConcat(CGAffineTransformMake(1, 0, 0, -1, 0, bh), t), CGRectMake(0, 0, bw, bh) };
+        paint_end_clip(c, q, layered, CGRectApplyAffineTransform(CGRectMake(0, 0, bw, bh), t), clip_image, &icl);
+    }
+}
+
+/* ---- RenderEffect, on the pixels of a node's layer */
+static int blur_box(float radius)
+{
+    /* Android's radius is turned into a Gaussian's sigma as HWUI does (Blur::convertRadiusToSigma); three box blurs of this
+       width make that Gaussian (the SVG filter spec's approximation) */
+    float sigma = radius > 0 ? 0.57735f * radius + 0.5f : 0;
+    if (sigma < 0.6f) return 1;
+    int d = (int)floorf(sigma * 3 * sqrtf(2 * (float)M_PI) / 4 + 0.5f);
+    return d < 1 ? 1 : (d | 1);
+}
+static void fx_blur(gbitmap *b, float rx, float ry, int tile)
+{
+    int kw = blur_box(rx), kh = blur_box(ry);
+    if (kw <= 1 && kh <= 1) return;
+    vImage_Buffer src = { b->px, (vImagePixelCount)b->h, (vImagePixelCount)b->w, b->stride };
+    vImage_Buffer tmp = { malloc(b->stride * (size_t)b->h), (vImagePixelCount)b->h, (vImagePixelCount)b->w, b->stride };
+    if (!tmp.data) return;
+    Pixel_8888 clear = { 0, 0, 0, 0 };
+    /* CLAMP (and REPEAT, MIRROR) carry the edge on; DECAL is transparent outside */
+    vImage_Flags fl = tile == 3 ? kvImageBackgroundColorFill : kvImageEdgeExtend;
+    vImageBoxConvolve_ARGB8888(&src, &tmp, NULL, 0, 0, (uint32_t)kh, (uint32_t)kw, clear, fl);
+    vImageBoxConvolve_ARGB8888(&tmp, &src, NULL, 0, 0, (uint32_t)kh, (uint32_t)kw, clear, fl);
+    vImageBoxConvolve_ARGB8888(&src, &tmp, NULL, 0, 0, (uint32_t)kh, (uint32_t)kw, clear, fl);
+    memcpy(b->px, tmp.data, b->stride * (size_t)b->h);
+    free(tmp.data);
+}
+/* Android's 4x5 colour matrix, on unpremultiplied colours (offsets in 0..255) */
+static void fx_cmatrix(gbitmap *b, const float *m)
+{
+    bool premul_ok = m[3] == 0 && m[8] == 0 && m[13] == 0 && m[4] == 0 && m[9] == 0 && m[14] == 0 &&
+                     m[15] == 0 && m[16] == 0 && m[17] == 0 && m[18] == 1 && m[19] == 0;
+    if (premul_ok) {
+        /* alpha untouched and no offsets: the same matrix works on premultiplied colours, in one pass of vImage. Its matrix is
+           applied as out[i] = sum_j in[j] * M[j*4+i] / divisor, on the bytes in memory order (R G B A here) */
+        int16_t mm[16];
+        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) {
+            float v = j < 3 && i < 3 ? m[i * 5 + j] : (i == j ? 1.0f : 0.0f);
+            float s = v * 256.0f;
+            mm[j * 4 + i] = (int16_t)lrintf(fmaxf(-32768.0f, fminf(32767.0f, s)));
+        }
+        vImage_Buffer buf = { b->px, (vImagePixelCount)b->h, (vImagePixelCount)b->w, b->stride };
+        vImageMatrixMultiply_ARGB8888(&buf, &buf, mm, 256, NULL, NULL, kvImageNoFlags);
+        /* colour above alpha is not premultiplied any more: clamp it */
+        for (int y = 0; y < b->h; y++) {
+            uint8_t *row = b->px + (size_t)y * b->stride;
+            for (int x = 0; x < b->w; x++) {
+                uint8_t *q = row + 4 * x, a = q[3];
+                if (q[0] > a) q[0] = a;
+                if (q[1] > a) q[1] = a;
+                if (q[2] > a) q[2] = a;
+            }
+        }
+        return;
+    }
+    for (int y = 0; y < b->h; y++) {
+        uint8_t *row = b->px + (size_t)y * b->stride;
+        for (int x = 0; x < b->w; x++) {
+            uint8_t *q = row + 4 * x;
+            float a = q[3], r = q[0], g = q[1], bl = q[2];
+            if (a > 0 && a < 255) { r = r * 255 / a; g = g * 255 / a; bl = bl * 255 / a; }
+            float o[4];
+            for (int i = 0; i < 4; i++) o[i] = m[i * 5] * r + m[i * 5 + 1] * g + m[i * 5 + 2] * bl + m[i * 5 + 3] * a + m[i * 5 + 4];
+            float na = fmaxf(0, fminf(255, o[3]));
+            for (int i = 0; i < 3; i++) q[i] = (uint8_t)lrintf(fmaxf(0, fminf(255, o[i])) * na / 255);
+            q[3] = (uint8_t)lrintf(na);
+        }
+    }
+}
+static void fx_cmode(gbitmap *b, uint32_t color, int mode)
+{
+    CGContextRef c = b->ctx;
+    CGContextSaveGState(c);
+    CGColorRef col = color_of(color, 1);
+    CGContextSetFillColorWithColor(c, col);
+    CGColorRelease(col);
+    CGContextSetBlendMode(c, blend_of(mode));
+    CGContextFillRect(c, CGRectMake(0, 0, b->w, b->h));
+    CGContextRestoreGState(c);
+}
+static void fx_apply(const geffect *e, gbitmap *b, float *dx, float *dy, int depth)
+{
+    if (!e || depth > 32) return;
+    if (e->kind == FX_CHAIN) {
+        fx_apply(e->in2, b, dx, dy, depth + 1);
+        fx_apply(e->in, b, dx, dy, depth + 1);
+        return;
+    }
+    fx_apply(e->in, b, dx, dy, depth + 1);
+    switch (e->kind) {
+    case FX_BLUR: fx_blur(b, e->a, e->b, e->tile); break;
+    case FX_CMATRIX: fx_cmatrix(b, e->cm); break;
+    case FX_CMODE: fx_cmode(b, (uint32_t)e->color, e->mode); break;
+    case FX_OFFSET: *dx += e->a; *dy += e->b; break;
+    default: break;
+    }
+}
+
+/* ---- replaying */
+static void node_draw(gcanvas *v, gnode *n);
+static void dl_replay(gcanvas *v, const gdl *d)
+{
+    if (!d || !d->n) return;
+    CGContextRef c = v->c;
+    int base = v->depth;
+    CGAffineTransform obase = v->base;
+    v->base = CGContextGetCTM(c);           /* setMatrix in a recording is relative to where it is drawn */
+    CGRect cb = CGRectNull;
+    bool cbv = false;
+    for (int k = 0; k < d->n; k++) {
+        const dlop *o = &d->ops[k];
+        if (o->kind >= DL_RECT && o->kind != DL_NODE && !CGRectIsNull(o->bb)) {
+            if (!cbv) { cb = CGContextGetClipBoundingBox(c); cbv = true; }
+            if (!CGRectIntersectsRect(cb, o->bb)) continue;      /* nothing of it would show */
+        }
+        if (o->kind < DL_COLOR || o->kind == DL_NODE) cbv = false;
+        switch (o->kind) {
+        case DL_SAVE: cv_save(v, false, 1, CGRectNull); break;
+        case DL_LAYER: cv_save_mode(v, true, o->i / 255.0f, CGRectMake(o->f[0], o->f[1], o->f[2] - o->f[0], o->f[3] - o->f[1]), o->j); break;
+        case DL_RESTORE: if (v->depth > base) cv_restore(v); break;
+        case DL_RESTORETO: { int to = base + o->i - 1; while (v->depth > to && v->depth > base) cv_restore(v); break; }
+        case DL_MATRIX: ex_matrix(v, o->f, o->flag != 0); break;
+        case DL_CLIPRECT: ex_clip_rect(v, CGRectMake(o->f[0], o->f[1], o->f[2] - o->f[0], o->f[3] - o->f[1]), o->i); break;
+        case DL_CLIPPATH: ex_clip_path(v, o->path, o->flag != 0, o->i); break;
+        case DL_COLOR: ex_color(v, (uint32_t)o->i, o->j); break;
+        case DL_RECT: ex_rect(v, CGRectMake(o->f[0], o->f[1], o->f[2] - o->f[0], o->f[3] - o->f[1]), o->p, o->sh); break;
+        case DL_PATH: draw_path(c, o->path, o->p, o->sh, o->flag != 0); break;
+        case DL_IMAGE: ex_image(v, o->img, o->f[0], o->f[1], o->f[2], o->f[3], o->f[4], o->f[5], o->f[6], o->f[7], o->p); break;
+        case DL_IMAGEM: ex_image_m(v, o->img, o->f, o->p); break;
+        case DL_TEXT: draw_line(v, o->line, o->f[0], o->f[1], o->p, o->sh); break;
+        case DL_NODE: node_draw(v, o->node); break;
+        }
+    }
+    while (v->depth > base) cv_restore(v);
+    v->base = obase;
+}
+/* the node's content in a layer of its size, the effect applied to the layer, the layer drawn where the node is */
+static void node_draw_fx(gcanvas *v, gnode *n, float alpha)
+{
+    int w = (int)ceilf(n->w), h = (int)ceilf(n->h);
+    if (w <= 0 || h <= 0) return;
+    if ((int64_t)w * h > 4096 * 4096) { dl_replay(v, n->dl); return; }
+    if (!n->fx_bm || n->fx_bm->w != w || n->fx_bm->h != h) {
+        bm_free(n->fx_bm);
+        n->fx_bm = bm_new(w, h);
+        if (!n->fx_bm) return;
+    } else memset(n->fx_bm->px, 0, n->fx_bm->stride * (size_t)h);
+    gcanvas *o = cv_new(n->fx_bm);
+    dl_replay(o, n->dl);
+    cv_free(o);
+    float dx = 0, dy = 0;
+    fx_apply(n->fx, n->fx_bm, &dx, &dy, 0);
+    CGImageRef img = bm_image(n->fx_bm);
+    if (!img) return;
+    CGContextRef c = v->c;
+    CGContextSaveGState(c);
+    CGContextSetAlpha(c, alpha);
+    CGContextSetBlendMode(c, blend_of(n->layer_mode));
+    CGContextSetInterpolationQuality(c, kCGInterpolationDefault);   /* a layer drawn scaled is filtered, as a texture is */
+    CGContextTranslateCTM(c, dx, dy + h); CGContextScaleCTM(c, 1, -1);
+    CGContextDrawImage(c, CGRectMake(0, 0, w, h), img);
+    CGContextRestoreGState(c);
+    CGImageRelease(img);
+}
+static void node_draw(gcanvas *v, gnode *n)
+{
+    if (!n || !n->dl || n->alpha <= 0 || n->drawing) return;
+    CGContextRef c = v->c;
+    n->drawing++;
+    cv_save(v, false, 1, CGRectNull);
+    if (n->l != 0 || n->t != 0) CGContextTranslateCTM(c, n->l, n->t);
+    if (!n->ident) CGContextConcatCTM(c, n->m);
+    if (n->clip_bounds && (n->w > 0 || n->h > 0)) CGContextClipToRect(c, CGRectMake(0, 0, n->w, n->h));
+    if (n->has_clip) CGContextClipToRect(c, n->clip);
+    if (n->outline) { CGContextAddPath(c, n->outline); CGContextClip(c); }
+    float alpha = n->alpha * (float)n->layer_alpha / 255.0f;
+    if (!CGRectIsEmpty(CGContextGetClipBoundingBox(c))) {
+        if (n->fx) node_draw_fx(v, n, alpha);
+        else if (alpha < 1 || n->layer_mode != 3) {
+            cv_save_mode(v, true, alpha, CGRectNull, n->layer_mode);
+            dl_replay(v, n->dl);
+            cv_restore(v);
+        } else dl_replay(v, n->dl);
+    }
+    cv_restore(v);
+    n->drawing--;
+}
+
+/* ---- recording: what each Canvas call keeps */
+static dlop *rec_draw(grec *r, int kind, const int32_t *p, gshader *sh, CGRect geom)
+{
+    dlop *o = dl_add(r, kind);
+    if (!o) return NULL;
+    if (p) { memcpy(o->p, p, sizeof(o->p)); if (!CGRectIsNull(geom)) o->bb = paint_bounds(geom, p); }
+    o->sh = shader_copy(sh);
+    return o;
+}
+/* a shape: kept as its path, or drawn now */
+static void cv_shape(gcanvas *v, CGPathRef path, const int32_t *p, gshader *sh, bool even_odd)
+{
+    if (v->rec) {
+        dlop *o = rec_draw(v->rec, DL_PATH, p, sh, CGPathGetBoundingBox(path));
+        if (!o) return;
+        o->path = CGPathRetain(path);
+        o->flag = even_odd;
+        /* a path with a shader is filled through a clip of it; its bounds are the path's */
+        return;
+    }
+    draw_path(v->c, path, p, sh, even_odd);
+}
+
 /* ---- Canvas */
 NAT(G_cvNew) { (void)self; gbitmap *b = H(gbitmap, 0); *ret = J(b ? (int64_t)(uintptr_t)cv_new(b) : 0); return true; }
-NAT(G_cvFree) { (void)self; (void)ret; cv_free(H(gcanvas, 0)); return true; }
-NAT(G_cvSave) { (void)self; gcanvas *v = H(gcanvas, 0); *ret = Ii(v ? cv_save(v, false, 1, CGRectNull) : 1); return true; }
+NAT(G_cvFree)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0);
+    if (v && v->rec) { rec_free(v->rec); free(v); return true; }
+    cv_free(v);
+    return true;
+}
+NAT(G_cvSave)
+{
+    (void)self;
+    gcanvas *v = H(gcanvas, 0);
+    if (v && v->rec) { rec_push(v->rec); dl_add(v->rec, DL_SAVE); *ret = Ii(v->rec->depth + 1); return true; }
+    *ret = Ii(v ? cv_save(v, false, 1, CGRectNull) : 1);
+    return true;
+}
+static int rec_layer(grec *r, CGRect b, int alpha, int mode)
+{
+    rec_push(r);
+    dlop *o = dl_add(r, DL_LAYER);
+    if (o) {
+        o->f[0] = (float)b.origin.x; o->f[1] = (float)b.origin.y; o->f[2] = (float)(b.origin.x + b.size.width); o->f[3] = (float)(b.origin.y + b.size.height);
+        o->i = alpha; o->j = mode;
+    }
+    if (b.size.width > 0 && b.size.height > 0) rec_clip(r, b);
+    return r->depth + 1;
+}
 /* (long, l, t, r, b, int alpha) */
 NAT(G_cvSaveLayer)
 {
     (void)self;
     gcanvas *v = H(gcanvas, 0);
     CGRect r = CGRectMake(a[1].f, a[2].f, a[3].f - a[1].f, a[4].f - a[2].f);
+    if (v && v->rec) { *ret = Ii(rec_layer(v->rec, r, a[5].i, 3)); return true; }
     *ret = Ii(v ? cv_save(v, true, a[5].i / 255.0f, r) : 1);
     return true;
 }
@@ -945,24 +1481,50 @@ NAT(G_cvSaveLayerMode)
     (void)self;
     gcanvas *v = H(gcanvas, 0);
     CGRect r = CGRectMake(a[1].f, a[2].f, a[3].f - a[1].f, a[4].f - a[2].f);
+    if (v && v->rec) { *ret = Ii(rec_layer(v->rec, r, a[5].i, a[6].i)); return true; }
     *ret = Ii(v ? cv_save_mode(v, true, a[5].i / 255.0f, r, a[6].i) : 1);
     return true;
 }
-NAT(G_cvRestore) { (void)self; (void)ret; gcanvas *v = H(gcanvas, 0); if (v) cv_restore(v); return true; }
-NAT(G_cvRestoreTo) { (void)self; (void)ret; gcanvas *v = H(gcanvas, 0); int n = a[1].i; if (v) while (v->depth + 1 > n && v->depth > 0) cv_restore(v); return true; }
-NAT(G_cvSaveCount) { (void)self; gcanvas *v = H(gcanvas, 0); *ret = Ii(v ? v->depth + 1 : 1); return true; }
+NAT(G_cvRestore)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0);
+    if (v && v->rec) { if (v->rec->depth > 0) { rec_pop(v->rec); dl_add(v->rec, DL_RESTORE); } return true; }
+    if (v) cv_restore(v);
+    return true;
+}
+NAT(G_cvRestoreTo)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0); int n = a[1].i;
+    if (v && v->rec) {
+        grec *r = v->rec;
+        if (r->depth + 1 > n && r->depth > 0) {
+            while (r->depth + 1 > n && r->depth > 0) rec_pop(r);
+            dlop *o = dl_add(r, DL_RESTORETO);
+            if (o) o->i = n < 1 ? 1 : n;
+        }
+        return true;
+    }
+    if (v) while (v->depth + 1 > n && v->depth > 0) cv_restore(v);
+    return true;
+}
+NAT(G_cvSaveCount) { (void)self; gcanvas *v = H(gcanvas, 0); *ret = Ii(!v ? 1 : v->rec ? v->rec->depth + 1 : v->depth + 1); return true; }
 /* (long, float[6] affine: sx kx tx ky sy ty, boolean set) */
 NAT(G_cvMatrix)
 {
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0); float *m = arr_data(a[1].l);
     if (!v || !m) return true;
-    CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
-    if (a[2].z) {
-        CGAffineTransform cur = CGContextGetCTM(v->c);
-        CGContextConcatCTM(v->c, CGAffineTransformInvert(cur));
-        CGContextConcatCTM(v->c, CGAffineTransformConcat(t, v->base));
-    } else CGContextConcatCTM(v->c, t);
+    if (v->rec) {
+        grec *r = v->rec;
+        CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
+        r->m = a[2].z ? t : CGAffineTransformConcat(t, r->m);
+        dlop *o = dl_add(r, DL_MATRIX);
+        if (o) { memcpy(o->f, m, sizeof(float) * 6); o->flag = a[2].z; }
+        return true;
+    }
+    ex_matrix(v, m, a[2].z);
     return true;
 }
 NAT(G_cvGetMatrix)
@@ -970,7 +1532,7 @@ NAT(G_cvGetMatrix)
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0); float *m = arr_data(a[1].l);
     if (!v || !m) return true;
-    CGAffineTransform t = CGAffineTransformConcat(CGContextGetCTM(v->c), CGAffineTransformInvert(v->base));
+    CGAffineTransform t = v->rec ? v->rec->m : CGAffineTransformConcat(CGContextGetCTM(v->c), CGAffineTransformInvert(v->base));
     m[0] = (float)t.a; m[1] = (float)t.c; m[2] = (float)t.tx; m[3] = (float)t.b; m[4] = (float)t.d; m[5] = (float)t.ty;
     return true;
 }
@@ -982,13 +1544,15 @@ NAT(G_cvClipRect)
     *ret = Ii(1);
     if (!v) return true;
     CGRect r = CGRectMake(a[1].f, a[2].f, a[3].f - a[1].f, a[4].f - a[2].f);
-    if (a[5].i == 0) {
-        CGRect all = CGContextGetClipBoundingBox(v->c);
-        CGContextAddRect(v->c, CGRectInset(all, -1, -1));
-        CGContextAddRect(v->c, r);
-        CGContextEOClip(v->c);
-    } else CGContextClipToRect(v->c, r);
-    *ret = Ii(!CGRectIsEmpty(CGContextGetClipBoundingBox(v->c)));
+    if (v->rec) {
+        grec *g = v->rec;
+        dlop *o = dl_add(g, DL_CLIPRECT);
+        if (o) { o->f[0] = a[1].f; o->f[1] = a[2].f; o->f[2] = a[3].f; o->f[3] = a[4].f; o->i = a[5].i; }
+        if (a[5].i != 0) rec_clip(g, r);
+        *ret = Ii(!CGRectIsEmpty(g->clip));
+        return true;
+    }
+    *ret = Ii(ex_clip_rect(v, r, a[5].i));
     return true;
 }
 /* (long, float[] path, int n, int fill (1 even-odd), int op) */
@@ -999,17 +1563,14 @@ NAT(G_cvClipPath)
     *ret = Ii(1);
     if (!v || !f) return true;
     CGPathRef p = build_path(f, a[2].i);
-    if (a[4].i == 0) {
-        CGRect all = CGContextGetClipBoundingBox(v->c);
-        CGContextAddRect(v->c, CGRectInset(all, -1, -1));
-        CGContextAddPath(v->c, p);
-        CGContextEOClip(v->c);
-    } else {
-        CGContextAddPath(v->c, p);
-        if (a[3].i == 1) CGContextEOClip(v->c); else CGContextClip(v->c);
-    }
+    if (v->rec) {
+        grec *g = v->rec;
+        dlop *o = dl_add(g, DL_CLIPPATH);
+        if (o) { o->path = CGPathRetain(p); o->flag = a[3].i == 1; o->i = a[4].i; }
+        if (a[4].i != 0) rec_clip(g, CGPathIsEmpty(p) ? CGRectZero : CGPathGetPathBoundingBox(p));
+        *ret = Ii(!CGRectIsEmpty(g->clip));
+    } else *ret = Ii(ex_clip_path(v, p, a[3].i == 1, a[4].i));
     CGPathRelease(p);
-    *ret = Ii(!CGRectIsEmpty(CGContextGetClipBoundingBox(v->c)));
     return true;
 }
 NAT(G_cvClipBounds)
@@ -1018,7 +1579,7 @@ NAT(G_cvClipBounds)
     gcanvas *v = H(gcanvas, 0); int32_t *o = arr_data(a[1].l);
     *ret = Ii(0);
     if (!v || !o) return true;
-    CGRect r = CGContextGetClipBoundingBox(v->c);
+    CGRect r = v->rec ? rec_local_clip(v->rec) : CGContextGetClipBoundingBox(v->c);
     if (CGRectIsNull(r) || CGRectIsEmpty(r)) { o[0] = o[1] = o[2] = o[3] = 0; return true; }
     o[0] = (int32_t)floor(r.origin.x); o[1] = (int32_t)floor(r.origin.y);
     o[2] = (int32_t)ceil(r.origin.x + r.size.width); o[3] = (int32_t)ceil(r.origin.y + r.size.height);
@@ -1031,25 +1592,14 @@ NAT(G_cvDrawColor)
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0);
     if (!v) return true;
-    CGContextRef c = v->c;
-    CGContextSaveGState(c);
-    CGRect all = CGContextGetClipBoundingBox(c);
-    int mode = a[2].i;
-    if (mode == 0) CGContextClearRect(c, all);
-    else {
-        CGColorRef col = color_of((uint32_t)a[1].i, 1);
-        CGContextSetFillColorWithColor(c, col);
-        CGColorRelease(col);
-        CGContextSetBlendMode(c, blend_of(mode));
-        CGContextFillRect(c, all);
-    }
-    CGContextRestoreGState(c);
+    if (v->rec) { dlop *o = dl_add(v->rec, DL_COLOR); if (o) { o->i = a[1].i; o->j = a[2].i; } return true; }
+    ex_color(v, (uint32_t)a[1].i, a[2].i);
     return true;
 }
 /* shapes: (long, l, t, r, b, [extra...], int[] paint, long shader) */
 static void shape(gcanvas *v, CGPathRef p, jobj *paint, int64_t shader)
 {
-    draw_path(v->c, p, paint_of(paint), (gshader *)(uintptr_t)shader, false);
+    cv_shape(v, p, paint_of(paint), (gshader *)(uintptr_t)shader, false);
 }
 NAT(G_cvDrawRect)
 {
@@ -1058,20 +1608,13 @@ NAT(G_cvDrawRect)
     if (!v) return true;
     CGRect r = CGRectMake(a[1].f, a[2].f, a[3].f - a[1].f, a[4].f - a[2].f);
     const int32_t *p = paint_of(a[5].l);
-    if (!a[6].j && p[P_STYLE] == 0 && p[P_CFMODE] < 0 && pf(p, P_SHRAD) <= 0 && p[P_XFER] == 3) {
-        /* the common case, without a path */
-        CGContextSaveGState(v->c);
-        CGColorRef cc = color_of((uint32_t)p[P_COLOR], 1);
-        CGContextSetFillColorWithColor(v->c, cc);
-        CGColorRelease(cc);
-        CGContextSetShouldAntialias(v->c, (p[P_FLAGS] & PF_AA) != 0);
-        CGContextFillRect(v->c, r);
-        CGContextRestoreGState(v->c);
+    gshader *sh = (gshader *)(uintptr_t)a[6].j;
+    if (v->rec) {
+        dlop *o = rec_draw(v->rec, DL_RECT, p, sh, r);
+        if (o) { o->f[0] = a[1].f; o->f[1] = a[2].f; o->f[2] = a[3].f; o->f[3] = a[4].f; }
         return true;
     }
-    CGPathRef path = CGPathCreateWithRect(r, NULL);
-    shape(v, path, a[5].l, a[6].j);
-    CGPathRelease(path);
+    ex_rect(v, r, p, sh);
     return true;
 }
 NAT(G_cvDrawRRect)
@@ -1120,7 +1663,7 @@ NAT(G_cvDrawPath)
     gcanvas *v = H(gcanvas, 0); float *f = arr_data(a[1].l);
     if (!v || !f) return true;
     CGPathRef p = build_path(f, a[2].i);
-    draw_path(v->c, p, paint_of(a[4].l), (gshader *)(uintptr_t)a[5].j, a[3].i == 1);
+    cv_shape(v, p, paint_of(a[4].l), (gshader *)(uintptr_t)a[5].j, a[3].i == 1);
     CGPathRelease(p);
     return true;
 }
@@ -1144,7 +1687,7 @@ NAT(G_cvDrawLines)
             else CGPathAddRect(path, NULL, CGRectMake(f[i] - sw / 2, f[i + 1] - sw / 2, sw, sw));
         }
     } else for (int i = off; i + 3 < off + n; i += 4) { CGPathMoveToPoint(path, NULL, f[i], f[i + 1]); CGPathAddLineToPoint(path, NULL, f[i + 2], f[i + 3]); }
-    draw_path(v->c, path, q, (gshader *)(uintptr_t)a[5].j, false);
+    cv_shape(v, path, q, (gshader *)(uintptr_t)a[5].j, false);
     CGPathRelease(path);
     return true;
 }
@@ -1160,21 +1703,14 @@ NAT(G_cvDrawBitmap)
     float sl = a[2].f, st = a[3].f, sr = a[4].f, sb = a[5].f, dl = a[6].f, dt = a[7].f, dr = a[8].f, db = a[9].f;
     if (sr - sl <= 0 || sb - st <= 0 || dr - dl == 0 || db - dt == 0) return true;
     CGImageRef full = bm_image(b);
-    bool whole = sl == 0 && st == 0 && sr == b->w && sb == b->h;
-    CGImageRef img = whole ? full : CGImageCreateWithImageInRect(full, CGRectMake(sl, st, sr - sl, sb - st));
-    CGContextRef c = v->c;
-    bool layered;
-    if (img && paint_begin(c, q, &layered)) {
-        CGContextSetFillColorWithColor(c, CGColorGetConstantColor(kCGColorBlack));
-        CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
-        CGContextSaveGState(c);
-        CGContextTranslateCTM(c, dl, db); CGContextScaleCTM(c, 1, -1);
-        CGContextDrawImage(c, CGRectMake(0, 0, dr - dl, db - dt), img);
-        CGContextRestoreGState(c);
-        struct image_clip icl = { img, CGAffineTransformMake(1, 0, 0, -1, dl, db), CGRectMake(0, 0, dr - dl, db - dt) };
-        paint_end_clip(c, q, layered, CGRectMake(dl, dt, dr - dl, db - dt), clip_image, &icl);
+    if (!full) return true;
+    if (v->rec) {
+        dlop *o = rec_draw(v->rec, DL_IMAGE, q, NULL, CGRectMake(dl, dt, dr - dl, db - dt));
+        if (o) { o->img = full; float f[8] = { sl, st, sr, sb, dl, dt, dr, db }; memcpy(o->f, f, sizeof(f)); }
+        else CGImageRelease(full);
+        return true;
     }
-    if (img && !whole) CGImageRelease(img);
+    ex_image(v, full, sl, st, sr, sb, dl, dt, dr, db, q);
     CGImageRelease(full);
     return true;
 }
@@ -1188,18 +1724,15 @@ NAT(G_cvDrawBitmapM)
     int32_t q[P_COUNT]; memcpy(q, p, sizeof(q));
     if (!a[3].l) q[P_FLAGS] |= PF_FILTER;
     CGImageRef img = bm_image(b);
-    CGContextRef c = v->c;
-    bool layered;
-    if (paint_begin(c, q, &layered)) {
-        CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
-        CGContextSaveGState(c);
-        CGContextConcatCTM(c, CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]));
-        CGContextTranslateCTM(c, 0, b->h); CGContextScaleCTM(c, 1, -1);
-        CGContextDrawImage(c, CGRectMake(0, 0, b->w, b->h), img);
-        CGContextRestoreGState(c);
-        struct image_clip icl = { img, CGAffineTransformConcat(CGAffineTransformMake(1, 0, 0, -1, 0, b->h), CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5])), CGRectMake(0, 0, b->w, b->h) };
-        paint_end_clip(c, q, layered, CGRectApplyAffineTransform(CGRectMake(0, 0, b->w, b->h), CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5])), clip_image, &icl);
+    if (!img) return true;
+    if (v->rec) {
+        CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
+        dlop *o = rec_draw(v->rec, DL_IMAGEM, q, NULL, CGRectApplyAffineTransform(CGRectMake(0, 0, b->w, b->h), t));
+        if (o) { o->img = img; memcpy(o->f, m, sizeof(float) * 6); }
+        else CGImageRelease(img);
+        return true;
     }
+    ex_image_m(v, img, m, q);
     CGImageRelease(img);
     return true;
 }
@@ -1209,9 +1742,131 @@ NAT(G_cvDrawText)
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0);
     if (!v || !a[1].l) return true;
-    draw_text(v, a[1].l, a[2].i, a[3].i, a[4].f, a[5].f, paint_of(a[6].l), (gface *)(uintptr_t)a[7].j, (gshader *)(uintptr_t)a[8].j);
+    const int32_t *p = paint_of(a[6].l);
+    gshader *sh = (gshader *)(uintptr_t)a[8].j;
+    float x = a[4].f, y = a[5].f;
+    CFStringRef str = cfstr(a[1].l, a[2].i, a[3].i);
+    CTLineRef line = make_line(str, p, (gface *)(uintptr_t)a[7].j);
+    CFRelease(str);
+    if (v->rec) {
+        float w = line_width(line, p), ts = pf(p, P_TEXTSIZE);
+        float xa = p[P_ALIGN] == 1 ? x - w / 2 : p[P_ALIGN] == 2 ? x - w : x;
+        CGFloat asc = 0, desc = 0;
+        CTLineGetTypographicBounds(line, &asc, &desc, NULL);
+        float m = ts / 2 + 2 + fabsf(pf(p, P_SKEWX)) * ts;      /* italics, glyphs past their advance, accents */
+        CGRect bb = CGRectMake(xa - m, y - (float)asc - m, w + 2 * m, (float)(asc + desc) + 2 * m);
+        dlop *o = rec_draw(v->rec, DL_TEXT, p, sh, bb);
+        if (o) { o->line = line; o->f[0] = x; o->f[1] = y; }
+        else CFRelease(line);
+        return true;
+    }
+    draw_line(v, line, x, y, p, sh);
+    CFRelease(line);
     return true;
 }
+
+/* ---- RenderNode and Picture: (rnNew) -> long node */
+NAT(G_rnNew) { (void)self; (void)a; *ret = J((int64_t)(uintptr_t)node_new()); return true; }
+NAT(G_rnFree) { (void)self; (void)ret; node_unref(H(gnode, 0)); return true; }
+/* (long node, int w, int h) -> long canvas: a recording, which rnEnd puts in the node */
+NAT(G_rnBegin)
+{
+    (void)self;
+    gnode *n = H(gnode, 0);
+    *ret = J(0);
+    if (!n) return true;
+    gcanvas *v = calloc(1, sizeof(*v));
+    grec *r = calloc(1, sizeof(*r));
+    r->node = node_ref(n);
+    r->dl = calloc(1, sizeof(gdl));
+    r->m = CGAffineTransformIdentity;
+    int w = a[1].i > 0 ? a[1].i : 0, h = a[2].i > 0 ? a[2].i : 0;
+    r->clip = CGRectMake(0, 0, w, h);
+    v->rec = r;
+    *ret = J((int64_t)(uintptr_t)v);
+    return true;
+}
+/* (long canvas): the recording becomes the node's content; the canvas is freed */
+NAT(G_rnEnd)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0);
+    if (!v || !v->rec) return true;
+    grec *r = v->rec;
+    gdl *old = r->node->dl;
+    r->node->dl = r->dl;
+    r->dl = NULL;
+    rec_free(r);
+    free(v);
+    dl_free(old);
+    return true;
+}
+NAT(G_rnDiscard)
+{
+    (void)self; (void)ret;
+    gnode *n = H(gnode, 0);
+    if (!n) return true;
+    dl_free(n->dl); n->dl = NULL;
+    bm_free(n->fx_bm); n->fx_bm = NULL;
+    return true;
+}
+/* (long node, float[] props, float[] outline path or null, int n, long effect)
+   props: left top width height, matrix (6: sx kx tx ky sy ty), identity, alpha, clipToBounds, has clip rect, clip l t r b,
+   layer alpha, layer mode */
+NAT(G_rnProps)
+{
+    (void)self; (void)ret;
+    gnode *n = H(gnode, 0); float *f = arr_data(a[1].l);
+    if (!n || !f || arr_len(a[1].l) < 20) return true;
+    n->l = f[0]; n->t = f[1]; n->w = f[2]; n->h = f[3];
+    n->m = CGAffineTransformMake(f[4], f[7], f[5], f[8], f[6], f[9]);
+    n->ident = f[10] != 0;
+    n->alpha = f[11];
+    n->clip_bounds = f[12] != 0;
+    n->has_clip = f[13] != 0;
+    n->clip = CGRectMake(f[14], f[15], f[16] - f[14], f[17] - f[15]);
+    n->layer_alpha = (int)f[18];
+    n->layer_mode = (int)f[19];
+    if (n->outline) { CGPathRelease(n->outline); n->outline = NULL; }
+    float *op = arr_data(a[2].l);
+    if (op) n->outline = build_path(op, a[3].i);
+    geffect *fx = fx_ref(H(geffect, 4));
+    fx_unref(n->fx);
+    n->fx = fx;
+    if (!fx && n->fx_bm) { bm_free(n->fx_bm); n->fx_bm = NULL; }
+    return true;
+}
+/* (long canvas, long node): drawn now, or kept in a recording by reference */
+NAT(G_rnDraw)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0); gnode *n = H(gnode, 1);
+    if (!v || !n) return true;
+    if (v->rec) {
+        if (n == v->rec->node) return true;         /* a node drawn into its own recording */
+        dlop *o = dl_add(v->rec, DL_NODE);
+        if (o) o->node = node_ref(n);
+        return true;
+    }
+    node_draw(v, n);
+    return true;
+}
+/* RenderEffect: (int kind, float a, float b, int tile or colour, int mode, long input, long input2, float[] matrix) -> long */
+NAT(G_fxNew)
+{
+    (void)self;
+    geffect *e = calloc(1, sizeof(*e));
+    atomic_init(&e->refs, 1);
+    e->kind = a[0].i; e->a = a[1].f; e->b = a[2].f;
+    e->tile = a[3].i; e->color = a[3].i; e->mode = a[4].i;
+    e->in = fx_ref(H(geffect, 5)); e->in2 = fx_ref(H(geffect, 6));
+    float *m = arr_data(a[7].l);
+    if (m && arr_len(a[7].l) >= 20) memcpy(e->cm, m, sizeof(e->cm));
+    else if (e->kind == FX_CMATRIX) e->kind = FX_NONE;
+    *ret = J((int64_t)(uintptr_t)e);
+    return true;
+}
+NAT(G_fxFree) { (void)self; (void)ret; fx_unref(H(geffect, 0)); return true; }
 
 /* ---- text measuring: (String, int start, int end, int[] paint, long typeface, ...) */
 NAT(G_txMeasure)
@@ -1391,11 +2046,7 @@ NAT(G_shMatrix)
 NAT(G_shFree)
 {
     (void)self; (void)ret;
-    gshader *s = H(gshader, 0);
-    if (!s) return true;
-    if (s->grad) CGGradientRelease(s->grad);
-    if (s->image) CGImageRelease(s->image);
-    free(s->colors); free(s->pos); free(s);
+    shader_free(H(gshader, 0));
     return true;
 }
 
@@ -1524,6 +2175,15 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "cvDrawBitmap", "(JJFFFFFFFF[I)V", G_cvDrawBitmap },
     { "cvDrawBitmapM", "(JJ[F[I)V", G_cvDrawBitmapM },
     { "cvDrawText", "(JLjava/lang/String;IIFF[IJJ)V", G_cvDrawText },
+    { "rnNew", "()J", G_rnNew },
+    { "rnFree", "(J)V", G_rnFree },
+    { "rnBegin", "(JII)J", G_rnBegin },
+    { "rnEnd", "(J)V", G_rnEnd },
+    { "rnDiscard", "(J)V", G_rnDiscard },
+    { "rnProps", "(J[F[FIJ)V", G_rnProps },
+    { "rnDraw", "(JJ)V", G_rnDraw },
+    { "fxNew", "(IFFIIJJ[F)J", G_fxNew },
+    { "fxFree", "(J)V", G_fxFree },
     { "txMeasure", "(Ljava/lang/String;II[IJ)F", G_txMeasure },
     { "txMetrics", "([IJ[F)F", G_txMetrics },
     { "txBounds", "(Ljava/lang/String;II[IJ[I)V", G_txBounds },

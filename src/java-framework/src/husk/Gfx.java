@@ -51,6 +51,17 @@ public final class Gfx {
     public static native long tfFromData(byte[] data);
     public static native int tfWeight(long tf);
 
+    // RenderNode and Picture: display lists (rnBegin hands a recording canvas, rnEnd makes it the node's content); RenderEffect
+    public static native long rnNew();
+    public static native void rnFree(long node);
+    public static native long rnBegin(long node, int w, int h);
+    public static native void rnEnd(long canvas);
+    public static native void rnDiscard(long node);
+    public static native void rnProps(long node, float[] props, float[] outline, int n, long effect);
+    public static native void rnDraw(long canvas, long node);
+    public static native long fxNew(int kind, float a, float b, int i, int mode, long in, long in2, float[] matrix);
+    public static native void fxFree(long fx);
+
     public static native long shLinear(float x0, float y0, float x1, float y1, int[] colors, float[] pos, int tile);
     public static native long shRadial(float cx, float cy, float r, int[] colors, float[] pos, int tile);
     public static native long shSweep(float cx, float cy, int[] colors, float[] pos);

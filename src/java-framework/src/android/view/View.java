@@ -1048,8 +1048,19 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
             if (mLayerPaint != null) a = a * mLayerPaint.getAlpha() / 255;
             c.saveLayerAlpha(0, 0, w, h, a);
         }
-        c.translate(-mScrollX, -mScrollY);
-        draw(c);
+        if (mRenderEffect != null && w > 0 && h > 0) {
+            /* a view with a RenderEffect (a blur, a colour filter) is drawn into a node of its size that the effect is applied to */
+            if (mEffectNode == null) mEffectNode = new android.graphics.RenderNode("View effect");
+            mEffectNode.setPosition(0, 0, w, h);
+            mEffectNode.setRenderEffect(mRenderEffect);
+            Canvas rc = mEffectNode.beginRecording(w, h);
+            try { rc.translate(-mScrollX, -mScrollY); draw(rc); }
+            finally { mEffectNode.endRecording(); }
+            c.drawRenderNode(mEffectNode);
+        } else {
+            c.translate(-mScrollX, -mScrollY);
+            draw(c);
+        }
         c.restoreToCount(save);
     }
 
@@ -1835,7 +1846,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public void setOpticalInsets(android.graphics.Insets p0) { huskFill.put("OpticalInsets", p0); }
     public void setPendingCredentialRequest(android.credentials.GetCredentialRequest p0, android.os.OutcomeReceiver p1) {}
     public void setPreferKeepClearRects(java.util.List p0) { huskFill.put("PreferKeepClearRects", p0); }
-    public void setRenderEffect(android.graphics.RenderEffect p0) {}
+    public void setRenderEffect(android.graphics.RenderEffect e) { if (e != mRenderEffect) { mRenderEffect = e; invalidate(); } }
+    private android.graphics.RenderEffect mRenderEffect;
+    private android.graphics.RenderNode mEffectNode;
     public void setRequestedFrameRate(float p0) { huskFill.put("RequestedFrameRate", Float.valueOf(p0)); }
     public void setRevealClip(boolean p0, float p1, float p2, float p3) {}
     public void setScrollBarDefaultDelayBeforeFade(int p0) { huskFill.put("ScrollBarDefaultDelayBeforeFade", Integer.valueOf(p0)); }

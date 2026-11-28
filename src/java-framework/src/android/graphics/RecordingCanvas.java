@@ -3,7 +3,7 @@ package android.graphics;
 public final class RecordingCanvas extends BaseRecordingCanvas {
     public static final int MAX_BITMAP_SIZE = 100 * 1024 * 1024;
     public RenderNode mNode;
-    RecordingCanvas(RenderNode node, Bitmap b) { super(b); mNode = node; }
+    RecordingCanvas(RenderNode node, long recording, int w, int h) { super(recording, w, h); mNode = node; }
     @Override public boolean isHardwareAccelerated() { return true; }
     public boolean isRecordingFor(Object o) { return o == mNode; }
     public void enableZ() {}

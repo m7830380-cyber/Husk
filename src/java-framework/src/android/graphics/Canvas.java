@@ -27,14 +27,19 @@ public class Canvas {
             mDensity = b.getDensity();
         }
     }
+    private int mW, mH;
+    /** Husk: draw into a recording (Gfx.rnBegin) of this size instead of a bitmap. */
+    void huskAdopt(long recording, int w, int h) { setBitmap(null); mNative = recording; mW = w; mH = h; }
+    /** Husk: the recording was handed over (Gfx.rnEnd frees it): forget it without freeing it. */
+    void huskDetach() { mNative = 0; }
     /** Husk: done with this canvas (its native state is freed; the bitmap is kept). */
     public void huskRelease() { setBitmap(null); }
     @Override protected void finalize() throws Throwable { if (mNative != 0) husk.Gfx.cvFree(mNative); mNative = 0; super.finalize(); }
 
     public boolean isHardwareAccelerated() { return false; }
     public boolean isOpaque() { return false; }
-    public int getWidth() { return mBitmap == null ? 0 : mBitmap.getWidth(); }
-    public int getHeight() { return mBitmap == null ? 0 : mBitmap.getHeight(); }
+    public int getWidth() { return mBitmap == null ? mW : mBitmap.getWidth(); }
+    public int getHeight() { return mBitmap == null ? mH : mBitmap.getHeight(); }
     public int getDensity() { return mDensity; }
     public void setDensity(int d) { mDensity = d; }
     public void setScreenDensity(int d) {}
@@ -46,6 +51,7 @@ public class Canvas {
     public void setDrawFilter(DrawFilter f) {}
 
     private void touched() { if (mBitmap != null) mBitmap.huskTouched(); }
+    void huskTouched() { touched(); }
 
     // ---- state
     public int save() { return mNative == 0 ? 1 : husk.Gfx.cvSave(mNative); }
