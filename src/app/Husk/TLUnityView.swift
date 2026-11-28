@@ -179,6 +179,23 @@ final class TLUnityUIView: UIView, UIKeyInput {
         if g.state == .ended, g.translation(in: self).x > 60 { if engine == .java { husk_java_back() } else { husk_flutter_back() } }
     }
 
+    /// The Java app's density. Android lays a phone out about 392dp wide (Pixel and Galaxy phones are 384-412dp); an iPhone Plus or
+    /// Pro Max is 430pt, so at a dp a point an Android app's text and controls come out a tenth smaller than on an Android phone that
+    /// size. Phones wider than that get a density that makes them 392dp wide; narrower ones and tablets keep a dp a point. A whole
+    /// number of dpi, as Android has, so the resources' density and the metrics' agree.
+    private var javaDensity: CGFloat {
+        let side = min(bounds.width, bounds.height)
+        guard side > 392, side < 600 else { return contentScaleFactor }
+        return (side * contentScaleFactor / 392 * 160).rounded() / 160
+    }
+
+    /// The home indicator, as an Android app is told of it: Android's gesture bar, 24dp at most. Apps tell gestures from the
+    /// three-button bar by its height (Telegram: past 32dp it is buttons, and it shades the bar for them), and iOS's 34pt is
+    /// past that; the indicator itself is a few points off the bottom edge, well inside 24dp.
+    private func javaNavigationBar(_ bottom: CGFloat) -> Int32 {
+        Int32(min(bottom * contentScaleFactor, 24 * javaDensity).rounded())
+    }
+
     private func keyboardMoved(_ note: Notification) {
         guard let window, let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
         let hiding = note.name == UIResponder.keyboardWillHideNotification
@@ -186,7 +203,7 @@ final class TLUnityUIView: UIView, UIKeyInput {
         let covered = hiding ? 0 : max(0, mine.maxY - window.convert(end, from: nil).minY)
         if engine == .java {
             let k = contentScaleFactor, inset = windowed ? UIEdgeInsets.zero : window.safeAreaInsets
-            husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), Int32((covered * k).rounded()))
+            husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), javaNavigationBar(inset.bottom), Int32((covered * k).rounded()))
             if hiding, isFirstResponder == false { husk_java_keyboard_closed() }
             return
         }
@@ -322,12 +339,12 @@ final class TLUnityUIView: UIView, UIKeyInput {
             started = husk_cocos_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
         case .java:
             // Husk's Dalvik runtime: libcore, ICU and Husk's Java framework, carried in the app.
-            husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(contentScaleFactor))
+            husk_java_set_runtime((Bundle.main.resourcePath ?? "") + "/java-runtime", Float(javaDensity))
             husk_java_set_night_mode(traitCollection.userInterfaceStyle == .dark ? 1 : 0)
             // The notch and the home indicator, in surface pixels: the app's window keeps its content out of them.
             if let inset = windowed ? UIEdgeInsets.zero : window?.safeAreaInsets {
                 let k = contentScaleFactor
-                husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), Int32(inset.bottom * k), 0)
+                husk_java_set_insets(Int32(inset.left * k), Int32(inset.top * k), Int32(inset.right * k), javaNavigationBar(inset.bottom), 0)
             }
             attachWebHost(fresh: true)
             started = husk_java_launch(apk, dataDir, layerPtr, Int32(width), Int32(height), angle, ca)
