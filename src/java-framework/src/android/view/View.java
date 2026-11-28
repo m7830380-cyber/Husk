@@ -468,7 +468,8 @@ public class View implements Drawable.Callback, KeyEvent.Callback {
     public boolean isDuplicateParentStateEnabled() { return (mPrivateFlags & PFLAG_DUPLICATE_PARENT_STATE) != 0; }
     public void setDuplicateParentStateEnabled(boolean e) { if (e) mPrivateFlags |= PFLAG_DUPLICATE_PARENT_STATE; else mPrivateFlags &= ~PFLAG_DUPLICATE_PARENT_STATE; }
     public boolean isInEditMode() { return false; }
-    public boolean isHardwareAccelerated() { return false; }
+    /** Attached to a window: Husk's windows are hardware accelerated, as Android's are */
+    public boolean isHardwareAccelerated() { return mRoot != null; }
     public boolean isInTouchMode() { return true; }
     public boolean isSaveEnabled() { return (mPrivateFlags & PFLAG_SAVE_DISABLED) == 0; }
     public void setSaveEnabled(boolean e) { if (e) mPrivateFlags &= ~PFLAG_SAVE_DISABLED; else mPrivateFlags |= PFLAG_SAVE_DISABLED; }

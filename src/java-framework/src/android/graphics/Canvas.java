@@ -36,7 +36,12 @@ public class Canvas {
     public void huskRelease() { setBitmap(null); }
     @Override protected void finalize() throws Throwable { if (mNative != 0) husk.Gfx.cvFree(mNative); mNative = 0; super.finalize(); }
 
-    public boolean isHardwareAccelerated() { return false; }
+    private boolean mHw;
+    /** The window's canvas is hardware accelerated, as Android's is (its RenderNodes, effects and shaders are drawn as HWUI draws
+        them); a canvas on an app's own bitmap is not. */
+    public boolean isHardwareAccelerated() { return mHw; }
+    /** Husk: this canvas draws a window (husk.ViewRoot). */
+    public void huskSetHardwareAccelerated(boolean hw) { mHw = hw; }
     public boolean isOpaque() { return false; }
     public int getWidth() { return mBitmap == null ? mW : mBitmap.getWidth(); }
     public int getHeight() { return mBitmap == null ? mH : mBitmap.getHeight(); }

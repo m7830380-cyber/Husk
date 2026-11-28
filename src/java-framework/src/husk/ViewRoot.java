@@ -327,6 +327,7 @@ public final class ViewRoot implements ViewParent {
             if (sCanvas != null) sCanvas.huskRelease();
             sScreen = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
             sCanvas = new Canvas(sScreen);
+            sCanvas.huskSetHardwareAccelerated(true);
         }
         sScreen.eraseColor(0);
         int gen = sScreen.getGenerationId();

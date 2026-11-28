@@ -26,6 +26,9 @@
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-dvm-javaapp.h"
 #include "husk-tl-internal.h"
+#include "husk-tl-agsl.h"
+
+void tl_log_line(const char *fmt, ...);
 
 const char *tl_path_resolve(const char *path, char *buf, size_t n);
 
@@ -255,7 +258,7 @@ static CTFontRef sized(gface *g, float size)
 
 /* ================================================================== shaders */
 
-enum { SH_LINEAR, SH_RADIAL, SH_SWEEP, SH_BITMAP };
+enum { SH_LINEAR, SH_RADIAL, SH_SWEEP, SH_BITMAP, SH_RUNTIME };
 typedef struct gshader {
     int kind;
     float x0, y0, x1, y1, r;
@@ -266,7 +269,35 @@ typedef struct gshader {
     CGImageRef image;               /* SH_BITMAP */
     int iw, ih;
     CGAffineTransform local;
+    struct grt *rt;                 /* SH_RUNTIME: an AGSL shader, its uniforms and children */
 } gshader;
+
+/* A RuntimeShader: the translated program (shared, compiled for Metal once) and its uniforms and child shaders as set */
+typedef struct gprog { atomic_int refs; agsl_info *info; void *pso; bool failed; } gprog;
+typedef struct grt { gprog *prog; float *u; gshader *child[16]; } grt;
+static gshader *shader_copy(const gshader *s);
+static void shader_free(gshader *s);
+static void rt_free(grt *r)
+{
+    if (!r) return;
+    for (int i = 0; i < 16; i++) shader_free(r->child[i]);
+    if (r->prog && atomic_fetch_sub(&r->prog->refs, 1) == 1) { agsl_info_free(r->prog->info); free(r->prog); }
+    free(r->u);
+    free(r);
+}
+static grt *rt_copy(const grt *r)
+{
+    if (!r) return NULL;
+    grt *c = calloc(1, sizeof(*c));
+    c->prog = r->prog;
+    if (c->prog) atomic_fetch_add(&c->prog->refs, 1);
+    int n = r->prog && r->prog->info ? r->prog->info->nfloats : 0;
+    c->u = calloc((size_t)(n > 0 ? n : 1), sizeof(float));
+    if (n > 0 && r->u) memcpy(c->u, r->u, sizeof(float) * (size_t)n);
+    for (int i = 0; i < 16; i++) c->child[i] = shader_copy(r->child[i]);
+    return c;
+}
+static void rt_fill(CGContextRef c, const gshader *s);
 
 static CGColorRef color_of(uint32_t c, float alpha)
 {
@@ -319,6 +350,7 @@ static void shader_fill(CGContextRef c, const gshader *s, float alpha)
     CGContextSaveGState(c);
     CGContextSetAlpha(c, alpha);
     CGContextConcatCTM(c, s->local);
+    if (s->kind == SH_RUNTIME) { rt_fill(c, s); CGContextRestoreGState(c); return; }
     CGGradientDrawingOptions ext = s->tile == 0 ? (kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation) : 0;
     if (s->kind == SH_LINEAR) {
         if (s->tile == 0) CGContextDrawLinearGradient(c, s->grad, CGPointMake(s->x0, s->y0), CGPointMake(s->x1, s->y1), ext);
@@ -927,6 +959,111 @@ NAT(G_bmCopy)
     return true;
 }
 
+/* ================================================================== RuntimeShader (AGSL, on the GPU) */
+
+/* Run the shader over w x h pixels: pixel (x, y) is its main() at m * (x + 0.5, y + 0.5). The child content_idx, when there is
+   content, reads those pixels (a RenderEffect's input: transparent outside them, filtered); the other children are what the app
+   set (bitmaps, gradients). */
+static bool rt_run(const gshader *s, const gbitmap *content, int content_idx, uint8_t *out, int w, int h, size_t stride, const float m[6])
+{
+    grt *rt = s ? s->rt : NULL;
+    if (!rt || !rt->prog || !rt->prog->info || !rt->prog->info->msl) return false;
+    gprog *g = rt->prog;
+    if (!g->pso) {
+        if (g->failed) return false;
+        char err[1024] = "";
+        g->pso = agsl_pipeline(g->info->msl, err, sizeof(err));
+        if (!g->pso) { g->failed = true; tl_log_line("agsl: a RuntimeShader did not compile for Metal (it draws nothing): %s", err); return false; }
+    }
+    const agsl_info *in = g->info;
+    agsl_cdesc cd[16];
+    memset(cd, 0, sizeof(cd));
+    uint8_t *pix = NULL; size_t npix = 0;
+    float *stops = NULL; int nstops = 0;
+    for (int k = 0; k < in->nc && k < 16; k++) {
+        agsl_cdesc *d = &cd[k];
+        d->m[0] = 1; d->m[4] = 1;
+        if (in->c[k].kind != AGSL_CHILD_SHADER) continue;
+        if (k == content_idx && content) {
+            size_t bytes = content->stride * (size_t)content->h;
+            uint8_t *np = realloc(pix, npix + bytes);
+            if (!np) continue;
+            pix = np;
+            memcpy(pix + npix, content->px, bytes);
+            d->kind = AGSL_C_IMAGE; d->tile = 3; d->filter = 1;
+            d->w = content->w; d->h = content->h; d->stride = (int)(content->stride / 4); d->off = (int)(npix / 4);
+            npix += bytes;
+            continue;
+        }
+        const gshader *c = rt->child[k];
+        if (!c) continue;
+        CGAffineTransform inv = CGAffineTransformInvert(c->local);
+        d->m[0] = (float)inv.a; d->m[1] = (float)inv.c; d->m[2] = (float)inv.tx; d->m[3] = (float)inv.b; d->m[4] = (float)inv.d; d->m[5] = (float)inv.ty;
+        d->tile = c->tile;
+        if (c->kind == SH_BITMAP && c->image && CGImageGetBitsPerPixel(c->image) == 32 && CGImageGetBytesPerRow(c->image) % 4 == 0) {
+            CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(c->image));
+            if (!data) continue;
+            size_t bytes = (size_t)CFDataGetLength(data);
+            uint8_t *np = realloc(pix, npix + bytes);
+            if (np) {
+                pix = np;
+                memcpy(pix + npix, CFDataGetBytePtr(data), bytes);
+                d->kind = AGSL_C_IMAGE; d->filter = 1;
+                d->w = c->iw; d->h = c->ih; d->stride = (int)(CGImageGetBytesPerRow(c->image) / 4); d->off = (int)(npix / 4);
+                npix += bytes;
+            }
+            CFRelease(data);
+        } else if ((c->kind == SH_LINEAR || c->kind == SH_RADIAL || c->kind == SH_SWEEP) && c->ncolors > 0 && c->colors) {
+            int n = c->ncolors;
+            float *ns = realloc(stops, sizeof(float) * 4 * (size_t)(nstops + 2 * n));
+            if (!ns) continue;
+            stops = ns;
+            for (int i = 0; i < n; i++) {
+                uint32_t col = c->colors[i];
+                float *q = stops + 4 * (nstops + i);
+                q[0] = ((col >> 16) & 255) / 255.0f; q[1] = ((col >> 8) & 255) / 255.0f; q[2] = (col & 255) / 255.0f; q[3] = (col >> 24) / 255.0f;
+                float *pp = stops + 4 * (nstops + n + i);
+                pp[0] = c->pos ? c->pos[i] : (n == 1 ? 0 : (float)i / (n - 1)); pp[1] = pp[2] = pp[3] = 0;
+            }
+            d->kind = c->kind == SH_LINEAR ? AGSL_C_LINEAR : c->kind == SH_RADIAL ? AGSL_C_RADIAL : AGSL_C_SWEEP;
+            d->n = n; d->stop0 = nstops;
+            nstops += 2 * n;
+            d->g[0] = c->x0; d->g[1] = c->y0; d->g[2] = c->kind == SH_LINEAR ? c->x1 : c->r; d->g[3] = c->y1;
+        }
+    }
+    bool ok = agsl_run(g->pso, rt->u, in->nfloats, cd, in->nc, pix, npix, stops, nstops, out, w, h, stride, m);
+    free(pix); free(stops);
+    return ok;
+}
+/* a paint's RuntimeShader: run over the pixels the clip covers, put there 1:1 (the context is in the shader's coordinates) */
+static void rt_fill(CGContextRef c, const gshader *s)
+{
+    CGRect box = CGContextGetClipBoundingBox(c);
+    if (CGRectIsNull(box) || CGRectIsEmpty(box)) return;
+    CGRect dev = CGContextConvertRectToDeviceSpace(c, box);
+    double x0 = floor(dev.origin.x), y0 = floor(dev.origin.y), x1 = ceil(dev.origin.x + dev.size.width), y1 = ceil(dev.origin.y + dev.size.height);
+    int w = (int)(x1 - x0), h = (int)(y1 - y0);
+    if (w <= 0 || h <= 0 || (int64_t)w * h > 4096 * 4096) return;
+    CGAffineTransform inv = CGAffineTransformInvert(CGContextGetCTM(c));
+    /* output row 0 is the top: device y1, y up */
+    CGAffineTransform t = CGAffineTransformConcat(CGAffineTransformMake(1, 0, 0, -1, x0, y1), inv);
+    float m[6] = { (float)t.a, (float)t.c, (float)t.tx, (float)t.b, (float)t.d, (float)t.ty };
+    gbitmap *o = bm_new(w, h);
+    if (!o) return;
+    if (rt_run(s, NULL, -1, o->px, w, h, o->stride, m)) {
+        CGImageRef img = bm_image(o);
+        if (img) {
+            CGContextSaveGState(c);
+            CGContextConcatCTM(c, inv);
+            CGContextSetInterpolationQuality(c, kCGInterpolationNone);
+            CGContextDrawImage(c, CGRectMake(x0, y0, w, h), img);
+            CGContextRestoreGState(c);
+            CGImageRelease(img);
+        }
+    }
+    bm_free(o);
+}
+
 /* ================================================================== display lists (RenderNode, Picture) */
 /*
  * Android records what a RenderNode's (or a Picture's) canvas draws and replays it each time the node is drawn; so does Husk. A
@@ -957,7 +1094,7 @@ typedef struct dlop {
 } dlop;
 typedef struct gdl { dlop *ops; int n, cap; } gdl;
 
-enum { FX_BLUR, FX_CMATRIX, FX_CMODE, FX_OFFSET, FX_CHAIN, FX_NONE };
+enum { FX_BLUR, FX_CMATRIX, FX_CMODE, FX_OFFSET, FX_CHAIN, FX_NONE, FX_RUNTIME };
 struct geffect {
     atomic_int refs;
     int kind;
@@ -965,6 +1102,8 @@ struct geffect {
     int tile, color, mode;
     float cm[20];
     geffect *in, *in2;              /* the input (applied first); a chain's outer (in) and inner (in2) */
+    gshader *rt;                    /* FX_RUNTIME: the shader as it was, and which of its children is the content */
+    int content;
 };
 
 struct gnode {
@@ -997,6 +1136,7 @@ static void shader_free(gshader *s)
     if (!s) return;
     if (s->grad) CGGradientRelease(s->grad);
     if (s->image) CGImageRelease(s->image);
+    rt_free(s->rt);
     free(s->colors); free(s->pos); free(s);
 }
 /* the shader as it is now: a recording keeps it so, whatever is done to the Java one later (a new local matrix each frame) */
@@ -1011,6 +1151,7 @@ static gshader *shader_copy(const gshader *s)
     else c->colors = NULL;
     if (s->pos && s->ncolors > 0) { c->pos = malloc(sizeof(float) * (size_t)s->ncolors); memcpy(c->pos, s->pos, sizeof(float) * (size_t)s->ncolors); }
     else c->pos = NULL;
+    c->rt = rt_copy(s->rt);
     return c;
 }
 
@@ -1018,6 +1159,7 @@ static void fx_unref(geffect *e)
 {
     if (!e || atomic_fetch_sub(&e->refs, 1) != 1) return;
     fx_unref(e->in); fx_unref(e->in2);
+    shader_free(e->rt);
     free(e);
 }
 static geffect *fx_ref(geffect *e) { if (e) atomic_fetch_add(&e->refs, 1); return e; }
@@ -1320,6 +1462,7 @@ static void fx_apply(const geffect *e, gbitmap *b, float *dx, float *dy, int dep
     case FX_CMATRIX: fx_cmatrix(b, e->cm); break;
     case FX_CMODE: fx_cmode(b, (uint32_t)e->color, e->mode); break;
     case FX_OFFSET: *dx += e->a; *dy += e->b; break;
+    case FX_RUNTIME: { const float id[6] = { 1, 0, 0, 0, 1, 0 }; rt_run(e->rt, b, e->content, b->px, b->w, b->h, b->stride, id); break; }
     default: break;
     }
 }
@@ -1867,6 +2010,68 @@ NAT(G_fxNew)
     return true;
 }
 NAT(G_fxFree) { (void)self; (void)ret; fx_unref(H(geffect, 0)); return true; }
+/* (long runtime shader, String content child) -> long: the shader as it is now, run over a node's content */
+NAT(G_fxRuntime)
+{
+    (void)self;
+    gshader *s = H(gshader, 0);
+    geffect *e = calloc(1, sizeof(*e));
+    atomic_init(&e->refs, 1);
+    e->kind = FX_NONE;
+    e->content = -1;
+    if (s && s->rt) {
+        e->kind = FX_RUNTIME;
+        e->rt = shader_copy(s);
+        e->content = a[1].l ? agsl_child_index(s->rt->prog->info, tl_jni_string(a[1].l)) : -1;
+    }
+    *ret = J((int64_t)(uintptr_t)e);
+    return true;
+}
+/* (String agsl) -> long shader */
+NAT(G_rtNew)
+{
+    (void)self;
+    const char *src = a[0].l ? tl_jni_string(a[0].l) : NULL;
+    gshader *s = calloc(1, sizeof(*s));
+    s->kind = SH_RUNTIME; s->local = CGAffineTransformIdentity;
+    grt *rt = calloc(1, sizeof(*rt));
+    gprog *g = calloc(1, sizeof(*g));
+    atomic_init(&g->refs, 1);
+    g->info = agsl_translate(src ? src : "");
+    if (g->info && !g->info->msl) tl_log_line("agsl: a RuntimeShader could not be translated (%s); it draws nothing", g->info->err);
+    rt->prog = g;
+    int n = g->info ? g->info->nfloats : 0;
+    rt->u = calloc((size_t)(n > 0 ? n : 1), sizeof(float));
+    s->rt = rt;
+    *ret = J((int64_t)(uintptr_t)s);
+    return true;
+}
+/* (long shader, String name, float[] values) */
+NAT(G_rtUniform)
+{
+    (void)self; (void)ret;
+    gshader *s = H(gshader, 0);
+    float *v = arr_data(a[2].l);
+    if (!s || !s->rt || !a[1].l || !v) return true;
+    const agsl_info *in = s->rt->prog->info;
+    int k = agsl_uniform_index(in, tl_jni_string(a[1].l));
+    if (k < 0) return true;
+    int n = (int)arr_len(a[2].l), room = in->u[k].size * in->u[k].count;
+    memcpy(s->rt->u + in->u[k].off, v, sizeof(float) * (size_t)(n < room ? n : room));
+    return true;
+}
+/* (long shader, String name, long child shader or 0) */
+NAT(G_rtChild)
+{
+    (void)self; (void)ret;
+    gshader *s = H(gshader, 0);
+    if (!s || !s->rt || !a[1].l) return true;
+    int k = agsl_child_index(s->rt->prog->info, tl_jni_string(a[1].l));
+    if (k < 0 || k >= 16) return true;
+    shader_free(s->rt->child[k]);
+    s->rt->child[k] = shader_copy(H(gshader, 2));
+    return true;
+}
 
 /* ---- text measuring: (String, int start, int end, int[] paint, long typeface, ...) */
 NAT(G_txMeasure)
@@ -2184,6 +2389,10 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "rnDraw", "(JJ)V", G_rnDraw },
     { "fxNew", "(IFFIIJJ[F)J", G_fxNew },
     { "fxFree", "(J)V", G_fxFree },
+    { "fxRuntime", "(JLjava/lang/String;)J", G_fxRuntime },
+    { "rtNew", "(Ljava/lang/String;)J", G_rtNew },
+    { "rtUniform", "(JLjava/lang/String;[F)V", G_rtUniform },
+    { "rtChild", "(JLjava/lang/String;J)V", G_rtChild },
     { "txMeasure", "(Ljava/lang/String;II[IJ)F", G_txMeasure },
     { "txMetrics", "([IJ[F)F", G_txMetrics },
     { "txBounds", "(Ljava/lang/String;II[IJ[I)V", G_txBounds },

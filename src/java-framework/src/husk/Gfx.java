@@ -61,6 +61,11 @@ public final class Gfx {
     public static native void rnDraw(long canvas, long node);
     public static native long fxNew(int kind, float a, float b, int i, int mode, long in, long in2, float[] matrix);
     public static native void fxFree(long fx);
+    public static native long fxRuntime(long shader, String content);
+    // RuntimeShader: AGSL, run on the GPU
+    public static native long rtNew(String agsl);
+    public static native void rtUniform(long shader, String name, float[] v);
+    public static native void rtChild(long shader, String name, long child);
 
     public static native long shLinear(float x0, float y0, float x1, float y1, int[] colors, float[] pos, int tile);
     public static native long shRadial(float cx, float cy, float r, int[] colors, float[] pos, int tile);
