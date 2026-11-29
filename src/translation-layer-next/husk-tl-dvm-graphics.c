@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-dvm-javaapp.h"
@@ -2464,7 +2465,24 @@ bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any)
 void tl_ui_frame_done(void) { pthread_mutex_unlock(&S.lock); }
 bool tl_ui_has_frame(void) { return atomic_load(&S.any); }
 
+/* ---- the frame-time log (husk.ViewRoot): 0 this thread's time in these natives, 1 its CPU time, 2 and 3 the render thread's
+   upload of the screen and its drawing + swap; nanoseconds, running totals */
+uint64_t tl_dvm_gfx_nanos(void);
+uint64_t tl_ui_gl_nanos(int which);
+NAT(G_frameNanos)
+{
+    (void)self;
+    int k = a[0].i;
+    uint64_t v = 0;
+    if (k == 0) v = tl_dvm_gfx_nanos();
+    else if (k == 1) { struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts); v = (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
+    else v = tl_ui_gl_nanos(k == 3);
+    *ret = J((int64_t)v);
+    return true;
+}
+
 static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
+    { "frameNanos", "(I)J", G_frameNanos },
     { "bmNew", "(II)J", G_bmNew },
     { "bmFree", "(J)V", G_bmFree },
     { "bmErase", "(JI)V", G_bmErase },

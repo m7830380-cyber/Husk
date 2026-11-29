@@ -80,4 +80,6 @@ public final class Gfx {
 
     /** The window's views, drawn: Husk's render thread puts them on screen over the app's GL. 0: nothing to show. */
     public static native void present(long bm);
+    /** The frame-time log's clocks (nanoseconds, running totals): 0 this thread's time in these natives, 1 its CPU time, 2 the render thread's screen upload, 3 its drawing and swap. */
+    public static native long frameNanos(int which);
 }

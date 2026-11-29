@@ -598,6 +598,9 @@ static void log_pending(const char *where)
 /* ---- the view system's frame, drawn over whatever the app's GL drew (its own context, so the app's GL state is never touched) */
 
 bool tl_ui_frame_take(const uint8_t **px, int *w, int *h, bool *any);
+/* the render thread's share of a frame, for the frame-time log (husk.ViewRoot): the screen's upload, and drawing + swap */
+static _Atomic uint64_t g_gl_upload_ns, g_gl_swap_ns;
+uint64_t tl_ui_gl_nanos(int which) { return which ? atomic_load(&g_gl_swap_ns) : atomic_load(&g_gl_upload_ns); }
 void tl_ui_frame_done(void);
 bool tl_ui_has_frame(void);
 
@@ -1035,7 +1038,9 @@ static void *gl_main(void *arg)
         bool fresh = tl_ui_frame_take(&px, &fw, &fh, &any);
         if (fresh) {
             makeCurrent(dpy, surf, surf, ui);
+            int64_t tu = now_ns();
             if (any) ov_upload(&ov, px, fw, fh);
+            atomic_fetch_add(&g_gl_upload_ns, (uint64_t)(now_ns() - tu));
             else ov.tw = ov.th = 0;
             tl_ui_frame_done();
         }
@@ -1067,8 +1072,10 @@ static void *gl_main(void *arg)
             makeCurrent(dpy, surf, surf, ui);
             if (!app) { clearColor(0, 0, 0, tl_web_any_visible() && !app_frame_on() ? 0 : 1); clear(0x4000); }     /* web views show through from under the screen */
             if (!app) app_frame_draw(&appov, &appup, &appenc, A.cfg.width, A.cfg.height);
+            int64_t ts = now_ns();
             if (tl_ui_has_frame()) ov_draw(&ov, A.cfg.width, A.cfg.height);
             swapBuffers(dpy, surf);
+            atomic_fetch_add(&g_gl_swap_ns, (uint64_t)(now_ns() - ts));
             atomic_fetch_add(&A.frames, 1);
         }
         next += 1000000000ll / 60;

@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -513,7 +514,7 @@ static bool attach(tl_jclass *jc)
                     m->ninsns = rd32(ci + 12);
                     m->insns = (const uint16_t *)(ci + 16);
                 }
-                if (m->flags & 0x100 /* native */) m->intrinsic = dvm_intrinsic(name, m->name, m->sig);
+                if (m->flags & 0x100 /* native */) { m->intrinsic = dvm_intrinsic(name, m->name, m->sig); m->timed = m->intrinsic && !strcmp(name, "husk/Gfx"); }
                 else { dvm_native_fn dvm_fast_path(const char *, const char *, const char *); m->intrinsic = dvm_fast_path(name, m->name, m->sig); }
             }
         }
@@ -1072,11 +1073,26 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
     return ok;
 }
 
+/* Time this thread spent in husk.Gfx's natives (drawing, text, the screen's hand-over), for the frame-time log */
+static _Thread_local uint64_t t_gfx_ns;
+static _Thread_local int t_gfx_in;
+uint64_t tl_dvm_gfx_nanos(void) { return t_gfx_ns; }
+static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
+static bool timed_intrinsic(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
+{
+    if (t_gfx_in++) { bool ok = m->intrinsic(self, params, ret); t_gfx_in--; return ok; }
+    uint64_t t0 = mono_ns();
+    bool ok = m->intrinsic(self, params, ret);
+    t_gfx_ns += mono_ns() - t0;
+    t_gfx_in--;
+    return ok;
+}
+
 static bool dvm_call_inner(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 {
     ret->j = 0;
     if (m->proxy_method) { bool dvm_proxy_invoke(dvm_method *, jobj *, const jvalue *, jvalue *); return dvm_proxy_invoke(m, self, params, ret); }
-    if (m->intrinsic) return m->intrinsic(self, params, ret);
+    if (m->intrinsic) return m->timed ? timed_intrinsic(m, self, params, ret) : m->intrinsic(self, params, ret);
     if (!m->insns) {
         if (m->flags & 0x100) return call_native(m, self, params, ret);
         return dvm_throw("java/lang/AbstractMethodError", "%s.%s%s", m->cls->name, m->name, m->sig);

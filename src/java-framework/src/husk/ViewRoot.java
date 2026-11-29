@@ -198,11 +198,46 @@ public final class ViewRoot implements ViewParent {
     }
     private static void doFrame() {
         sScheduled = false;
+        long t0 = System.nanoTime(), g0 = Gfx.frameNanos(0), c0 = Gfx.frameNanos(1);
         ArrayList<ViewRoot> roots = new ArrayList<>(sRoots);
         for (ViewRoot r : roots) if (!r.mRemoved) r.performLayout();
+        long t1 = System.nanoTime(), g1 = Gfx.frameNanos(0);
         for (ViewRoot r : roots) if (!r.mRemoved && r.mObserver.dispatchOnPreDraw()) { scheduleFrame(); }
+        long t2 = System.nanoTime(), g2 = Gfx.frameNanos(0);
+        sPresentNs = 0;
         drawAll(roots);
         for (ViewRoot r : roots) if (!r.mRemoved) r.mObserver.dispatchOnDraw();
+        long t3 = System.nanoTime(), g3 = Gfx.frameNanos(0), c3 = Gfx.frameNanos(1);
+        frameStats(t0, t1 - t0, g1 - g0, t2 - t1, g2 - g1, t3 - t2, g3 - g2, c3 - c0);
+    }
+
+    /* ---- the frame-time log: every 2 s, where the main thread's time went per frame (layout, pre-draw listeners, drawing --
+       split into the app's Java and Husk's native drawing -- and handing the screen over), what it did between frames, and the
+       render thread's upload and swap. Java time is the interpreter running the app's code; native time is Husk's renderer. */
+    private static long sPresentNs;
+    private static long sWin0, sCpuWin0, sUp0, sSwap0;
+    private static long sN, sLay, sLayG, sPre, sPreG, sDraw, sDrawG, sPres, sFrameCpu, sWorst;
+    private static void frameStats(long t0, long lay, long layG, long pre, long preG, long draw, long drawG, long cpu) {
+        long now = System.nanoTime();
+        if (sWin0 == 0) {
+            sWin0 = t0; sCpuWin0 = Gfx.frameNanos(1); sUp0 = Gfx.frameNanos(2); sSwap0 = Gfx.frameNanos(3);
+            return;
+        }
+        sN++; sLay += lay; sLayG += layG; sPre += pre; sPreG += preG; sDraw += draw; sDrawG += drawG; sPres += sPresentNs; sFrameCpu += cpu;
+        long f = lay + pre + draw; if (f > sWorst) sWorst = f;
+        long win = now - sWin0;
+        if (win < 2_000_000_000L) return;
+        long cpuAll = Gfx.frameNanos(1) - sCpuWin0, up = Gfx.frameNanos(2) - sUp0, sw = Gfx.frameNanos(3) - sSwap0;
+        double n = sN, ms = 1e6;
+        double secs = win / 1e9;
+        long between = cpuAll - sFrameCpu;
+        android.util.Log.i("FrameTime", String.format(java.util.Locale.ROOT,
+            "%.1f fps | per frame ms: layout %.1f (native %.1f), pre-draw %.1f (native %.1f), draw %.1f (app java %.1f, native drawing %.1f, screen hand-over %.1f), worst frame %.1f"
+            + " | main thread between frames %.0f ms/s busy | render thread per frame ms: screen upload %.1f, draw+swap %.1f",
+            n / secs, sLay / n / ms, sLayG / n / ms, sPre / n / ms, sPreG / n / ms, sDraw / n / ms, (sDraw - sDrawG) / n / ms, (sDrawG - sPres) / n / ms, sPres / n / ms,
+            sWorst / ms, between / secs / ms, up / n / ms, sw / n / ms));
+        sWin0 = now; sCpuWin0 = Gfx.frameNanos(1); sUp0 = Gfx.frameNanos(2); sSwap0 = Gfx.frameNanos(3);
+        sN = sLay = sLayG = sPre = sPreG = sDraw = sDrawG = sPres = sFrameCpu = sWorst = 0;
     }
     private static Boolean sDump;
     private static int sDialogDumps;
@@ -354,7 +389,9 @@ public final class ViewRoot implements ViewParent {
         }
         // a window drawn counts even when its drawing left the generation alone (the screen must lose a closed dialog)
         boolean any = drew || sScreen.getGenerationId() != gen;
+        long tp = System.nanoTime();
         if (any || sPresentedAny) Gfx.present(any ? sScreen.huskNative() : 0);
+        sPresentNs = System.nanoTime() - tp;
         sPresentedAny = any;
     }
 
