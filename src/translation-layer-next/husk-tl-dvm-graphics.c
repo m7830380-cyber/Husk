@@ -164,12 +164,13 @@ static CTFontRef roboto(void)
     const char *p = tl_path_resolve("/system/fonts/Roboto-Regular.ttf", buf, sizeof(buf));
     struct stat st;
     if (getenv("TL_SYSFONTS")) { snprintf(buf, sizeof(buf), "%s/fonts/Roboto-Regular.ttf", getenv("TL_SYSFONTS")); p = buf; }
-    if (!p || stat(p, &st) != 0 || p[0] != '/' || !strncmp(p, "/system/", 8)) return NULL;
+    if (!p || stat(p, &st) != 0 || p[0] != '/' || !strncmp(p, "/system/", 8)) { tl_log_line("text: no Roboto (%s); the system font draws", p ? p : "?"); return NULL; }
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)p, (CFIndex)strlen(p), false);
     CFArrayRef ds = url ? CTFontManagerCreateFontDescriptorsFromURL(url) : NULL;
     if (ds && CFArrayGetCount(ds) > 0) f = CTFontCreateWithFontDescriptor(CFArrayGetValueAtIndex(ds, 0), 12, NULL);
     if (ds) CFRelease(ds);
     if (url) CFRelease(url);
+    tl_log_line("text: Roboto %s (%s)", f ? "from the system fonts" : "did not load", p);
     return f;
 }
 
@@ -738,8 +739,115 @@ static float line_width(CTLineRef line, const int32_t *p)
     return (float)CTLineGetTypographicBounds(line, NULL, NULL, NULL) * (pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1);
 }
 
+/*
+ * Android's text gamma. Skia, as Android builds it (SK_GAMMA_APPLY_TO_A8, SK_GAMMA_EXPONENT 1.4, SK_GAMMA_CONTRAST 0), corrects a
+ * glyph's coverage for the luminance of the text's colour before it is blended (SkMaskGamma's pre-blend): light text on a dark
+ * background gets more ink, as it would blended in linear light, dark text on light a little less. CoreGraphics blends the raw
+ * coverage, so light text came out thinner than on a phone. Text is drawn here into a coverage mask, the mask is put through
+ * Skia's table for the colour's luminance (one of 8 levels, as Skia keeps them), and the paint is filled through it.
+ */
+static uint8_t g_tgamma[8][256];
+static void tgamma_build(void)
+{
+    const float g = 1.4f;
+    for (int i = 0; i < 8; i++) {
+        int si = (i << 5) | (i << 2) | (i >> 1);                       /* sk_t_scale255<3> */
+        float src = si / 255.0f, lsrc = powf(src, g);
+        float dst = 1.0f - src, ldst = powf(dst, g);
+        for (int k = 0; k < 256; k++) {
+            float a = k / 255.0f, r;
+            if (fabsf(src - dst) < 1.0f / 256.0f) r = a;
+            else {
+                float lin = lsrc * a + (1.0f - a) * ldst;
+                float out = powf(lin, 1.0f / g);
+                r = (out - dst) / (src - dst);
+            }
+            int v = (int)lrintf(r * 255.0f);
+            g_tgamma[i][k] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
+        }
+    }
+}
+
+typedef struct tmask {
+    CGImageRef img;                 /* device-gray coverage, gamma-corrected */
+    double k[4];                    /* the device transform it was made for (its linear part) */
+    int fx, fy, lum, rx, ry, w, h;  /* quarter-pixel phase of the origin, gamma level; where it lies from the origin's pixel */
+} tmask;
+static void tmask_free(tmask *t) { if (t) { if (t->img) CGImageRelease(t->img); free(t); } }
+
+/* text drawn through a gamma-corrected mask; false when it cannot be (then it is drawn as it is) */
+static bool draw_line_masked(CGContextRef c, CTLineRef line, float x, float y, CGRect area, CGTextDrawingMode mode, float lw,
+                             const int32_t *p, tmask **cache)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, tgamma_build);
+    CGAffineTransform T = CGContextGetUserSpaceToDeviceSpaceTransform(c);
+    CGPoint o = CGPointApplyAffineTransform(CGPointMake(x, y), T);
+    if (!isfinite(o.x) || !isfinite(o.y)) return false;
+    double ix = floor(o.x), iy = floor(o.y);
+    int fx = (int)lrint((o.x - ix) * 4), fy = (int)lrint((o.y - iy) * 4);
+    if (fx == 4) { fx = 0; ix += 1; }
+    if (fy == 4) { fy = 0; iy += 1; }
+    uint32_t col = (uint32_t)p[P_COLOR];
+    int lum = (int)((((col >> 16) & 255) * 54 + ((col >> 8) & 255) * 183 + (col & 255) * 19) >> 8) >> 5;
+
+    tmask *t = cache ? __atomic_exchange_n(cache, (tmask *)NULL, __ATOMIC_ACQ_REL) : NULL;  /* taken while in use */
+    if (t && (t->k[0] != T.a || t->k[1] != T.b || t->k[2] != T.c || t->k[3] != T.d || t->fx != fx || t->fy != fy || t->lum != lum)) {
+        tmask_free(t); t = NULL;
+    }
+    if (!t) {
+        CGRect dr = CGRectApplyAffineTransform(area, T);
+        dr = CGRectOffset(dr, -ix, -iy);
+        dr = CGRectIntegral(CGRectInset(dr, -1, -1));
+        if (CGRectIsNull(dr) || dr.size.width < 1 || dr.size.height < 1 || dr.size.width * dr.size.height > 8.0 * 1024 * 1024
+            || dr.size.width > 16384 || dr.size.height > 16384) return false;
+        int w = (int)dr.size.width, h = (int)dr.size.height;
+        uint8_t *px = calloc((size_t)w * h, 1);
+        if (!px) return false;
+        CGColorSpaceRef gs = CGColorSpaceCreateDeviceGray();
+        CGContextRef m = CGBitmapContextCreate(px, (size_t)w, (size_t)h, 8, (size_t)w, gs, (CGBitmapInfo)kCGImageAlphaNone);
+        CGColorSpaceRelease(gs);
+        if (!m) { free(px); return false; }
+        /* the device transform, with the origin at its quarter-pixel phase and the mask's corner at (0, 0) */
+        CGAffineTransform Tm = T;
+        Tm.tx += (ix + fx / 4.0 - o.x) - dr.origin.x - ix;
+        Tm.ty += (iy + fy / 4.0 - o.y) - dr.origin.y - iy;
+        CGContextConcatCTM(m, Tm);
+        CGContextSetShouldAntialias(m, (p[P_FLAGS] & PF_AA) != 0);
+        CGContextSetShouldSmoothFonts(m, false);
+        CGContextSetGrayFillColor(m, 1, 1);
+        CGContextSetGrayStrokeColor(m, 1, 1);
+        float sx = pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1, skew = pf(p, P_SKEWX);
+        CGContextSetTextMatrix(m, CGAffineTransformMake(sx, 0, -skew, -1, 0, 0));
+        CGContextSetTextDrawingMode(m, mode);
+        CGContextSetLineWidth(m, lw);
+        CGContextSetLineJoin(m, kCGLineJoinRound);
+        CGContextSetTextPosition(m, x, y);
+        CTLineDraw(line, m);
+        const uint8_t *lut = g_tgamma[lum];
+        for (size_t i = 0, n = (size_t)w * h; i < n; i++) px[i] = lut[px[i]];
+        CGImageRef img = CGBitmapContextCreateImage(m);
+        CGContextRelease(m);
+        free(px);
+        if (!img) return false;
+        t = calloc(1, sizeof(*t));
+        if (!t) { CGImageRelease(img); return false; }
+        t->img = img; t->k[0] = T.a; t->k[1] = T.b; t->k[2] = T.c; t->k[3] = T.d;
+        t->fx = fx; t->fy = fy; t->lum = lum; t->rx = (int)dr.origin.x; t->ry = (int)dr.origin.y; t->w = w; t->h = h;
+    }
+    CGRect r = CGRectMake(ix + t->rx, iy + t->ry, t->w, t->h);
+    CGContextSaveGState(c);
+    CGContextConcatCTM(c, CGAffineTransformInvert(T));
+    CGContextClipToMask(c, r, t->img);
+    CGContextFillRect(c, r);
+    CGContextRestoreGState(c);
+    if (cache) { tmask *old = __atomic_exchange_n(cache, t, __ATOMIC_ACQ_REL); tmask_free(old); }
+    else tmask_free(t);
+    return true;
+}
+
 /* a line laid out (make_line), drawn: a recording keeps the line, so text is shaped once however often it is replayed */
-static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_t *p, gshader *sh)
+static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_t *p, gshader *sh, tmask **cache)
 {
     float w = line_width(line, p);
     if (p[P_ALIGN] == 1) x -= w / 2;
@@ -751,9 +859,11 @@ static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_
         CGContextSetTextMatrix(c, CGAffineTransformMake(sx, 0, -skew, -1, 0, 0));
         int style = p[P_STYLE];
         bool bold = (p[P_FLAGS] & PF_FAKEBOLD) != 0;
+        CGTextDrawingMode mode = kCGTextFill;
+        float lw = 0;
         if (bold || style != 0) {
-            CGContextSetLineWidth(c, style != 0 ? pf(p, P_STROKE) : pf(p, P_TEXTSIZE) / 24);
-            CGContextSetTextDrawingMode(c, style == 1 ? kCGTextStroke : kCGTextFillStroke);
+            lw = style != 0 ? pf(p, P_STROKE) : pf(p, P_TEXTSIZE) / 24;
+            mode = style == 1 ? kCGTextStroke : kCGTextFillStroke;
         } else {
             /* Android's glyph rasteriser (FreeType hinting + Skia's text contrast) gives stems more ink than
                CoreText does on iOS, where text otherwise looks thin: darken stems with a thin outline in the
@@ -765,12 +875,11 @@ static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_
             float tsd = pf(p, P_TEXTSIZE) * scale;
             float k = tsd <= 60 ? 0.022f : tsd >= 160 ? 0.010f : 0.022f - (tsd - 60) * (0.012f / 100);
             float dark = tsd * k;
-            if (dark > 0.05f) {
-                CGContextSetLineWidth(c, dark / scale);
-                CGContextSetLineJoin(c, kCGLineJoinRound);
-                CGContextSetTextDrawingMode(c, kCGTextFillStroke);
-            } else CGContextSetTextDrawingMode(c, kCGTextFill);
+            if (dark > 0.05f) { lw = dark / scale; mode = kCGTextFillStroke; }
         }
+        CGContextSetLineWidth(c, lw > 0 ? lw : 1);
+        CGContextSetLineJoin(c, kCGLineJoinRound);
+        CGContextSetTextDrawingMode(c, mode);
         CGFloat asc = 0, desc = 0;
         CTLineGetTypographicBounds(line, &asc, &desc, NULL);
         CGRect area = CGRectMake(x - 2, y - asc - 2, w + 4, asc + desc + 4);
@@ -782,8 +891,15 @@ static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_
             shader_fill(c, sh, (float)((uint32_t)p[P_COLOR] >> 24) / 255.0f);
             CGContextRestoreGState(c);
         } else {
-            CGContextSetTextPosition(c, x, y);
-            CTLineDraw(line, c);
+            /* the mask covers what glyphs reach past their advance and line (italics, accents) */
+            float ts = pf(p, P_TEXTSIZE), mg = ts / 2 + 2 + fabsf(skew) * ts + lw;
+            CGRect marea = CGRectMake(x - mg, y - (float)asc - mg, w + 2 * mg, (float)(asc + desc) + 2 * mg);
+            bool masked = pf(p, P_SHRAD) <= 0 && !getenv("TL_TEXT_GAMMA_OFF")
+                          && draw_line_masked(c, line, x, y, marea, mode, lw, p, cache);
+            if (!masked) {
+                CGContextSetTextPosition(c, x, y);
+                CTLineDraw(line, c);
+            }
         }
         if (p[P_FLAGS] & (PF_UNDERLINE | PF_STRIKE)) {
             float ts = pf(p, P_TEXTSIZE), th = ts / 18 > 1 ? ts / 18 : 1;
@@ -1089,6 +1205,7 @@ typedef struct dlop {
     CGPathRef path;
     CGImageRef img;
     CTLineRef line;
+    struct tmask *tm;               /* DL_TEXT: its coverage, gamma-corrected, kept for the next replay (draw_line) */
     gnode *node;
     int32_t p[P_COUNT];             /* the paint, for the draws */
 } dlop;
@@ -1192,6 +1309,7 @@ static void dl_free(gdl *d)
         if (o->path) CGPathRelease(o->path);
         if (o->img) CGImageRelease(o->img);
         if (o->line) CFRelease(o->line);
+        tmask_free(o->tm);
         node_unref(o->node);
     }
     free(d->ops);
@@ -1498,7 +1616,7 @@ static void dl_replay(gcanvas *v, const gdl *d)
         case DL_PATH: draw_path(c, o->path, o->p, o->sh, o->flag != 0); break;
         case DL_IMAGE: ex_image(v, o->img, o->f[0], o->f[1], o->f[2], o->f[3], o->f[4], o->f[5], o->f[6], o->f[7], o->p); break;
         case DL_IMAGEM: ex_image_m(v, o->img, o->f, o->p); break;
-        case DL_TEXT: draw_line(v, o->line, o->f[0], o->f[1], o->p, o->sh); break;
+        case DL_TEXT: draw_line(v, o->line, o->f[0], o->f[1], o->p, o->sh, &o->tm); break;
         case DL_NODE: node_draw(v, o->node); break;
         }
     }
@@ -1903,7 +2021,7 @@ NAT(G_cvDrawText)
         else CFRelease(line);
         return true;
     }
-    draw_line(v, line, x, y, p, sh);
+    draw_line(v, line, x, y, p, sh, NULL);
     CFRelease(line);
     return true;
 }
