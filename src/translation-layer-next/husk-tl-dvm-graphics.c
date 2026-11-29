@@ -418,6 +418,26 @@ static void shader_fill(CGContextRef c, const gshader *s, float alpha)
     CGContextRestoreGState(c);
 }
 
+/* ================================================================== where the drawing's time goes (the frame-time log) */
+
+/* counted on the thread that presents the screen only, logged every 2 s from present() as per-frame averages */
+enum { PR_COLOR, PR_RECT, PR_PATH, PR_IMAGE, PR_IMAGEM, PR_TEXT, PR_CLIP, PR_LAYER_IN, PR_LAYER_OUT, PR_FX, PR_N };
+static uint64_t g_pr_ns[PR_N];
+static uint64_t g_pr_layers, g_pr_layerpx, g_pr_cflayers, g_pr_cfpx, g_pr_mask_new, g_pr_mask_kept;
+static pthread_t g_ui_thread;
+static bool g_ui_known;
+static inline bool pr_on(void) { return g_ui_known && pthread_equal(pthread_self(), g_ui_thread); }
+static inline uint64_t pr_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
+/* the device pixels a layer begun now over this user-space rect would hold */
+static double pr_area(CGContextRef c, CGRect r)
+{
+    CGRect cb = CGContextGetClipBoundingBox(c);
+    r = CGRectIsNull(r) ? cb : CGRectIntersection(r, cb);
+    if (CGRectIsNull(r) || CGRectIsEmpty(r)) return 0;
+    r = CGRectApplyAffineTransform(r, CGContextGetUserSpaceToDeviceSpaceTransform(c));
+    return r.size.width * r.size.height;
+}
+
 /* ================================================================== canvases */
 
 typedef struct gcanvas {
@@ -461,6 +481,9 @@ static int cv_save_mode(gcanvas *v, bool layer, float alpha, CGRect bounds, int 
     if (v->depth < 256) {
         uint64_t bit = 1ull << (v->depth & 63);
         if (layer) {
+            bool pr = pr_on();
+            uint64_t t0 = pr ? pr_now() : 0;
+            if (pr) { g_pr_layers++; g_pr_layerpx += (uint64_t)pr_area(v->c, bounds.size.width > 0 && bounds.size.height > 0 ? bounds : CGRectNull); }
             v->layer_bits[v->depth >> 6] |= bit;
             CGContextSetAlpha(v->c, alpha);
             CGContextSetBlendMode(v->c, blend_of(mode));
@@ -468,6 +491,7 @@ static int cv_save_mode(gcanvas *v, bool layer, float alpha, CGRect bounds, int 
             else CGContextBeginTransparencyLayer(v->c, NULL);
             CGContextSetAlpha(v->c, 1);
             CGContextSetBlendMode(v->c, kCGBlendModeNormal);
+            if (pr) g_pr_ns[PR_LAYER_IN] += pr_now() - t0;
         } else v->layer_bits[v->depth >> 6] &= ~bit;
     }
     return ++v->depth;
@@ -476,7 +500,12 @@ static void cv_restore(gcanvas *v)
 {
     if (v->depth <= 0) return;
     v->depth--;
-    if (v->depth < 256 && (v->layer_bits[v->depth >> 6] & (1ull << (v->depth & 63)))) CGContextEndTransparencyLayer(v->c);
+    if (v->depth < 256 && (v->layer_bits[v->depth >> 6] & (1ull << (v->depth & 63)))) {
+        bool pr = pr_on();
+        uint64_t t0 = pr ? pr_now() : 0;
+        CGContextEndTransparencyLayer(v->c);
+        if (pr) g_pr_ns[PR_LAYER_OUT] += pr_now() - t0;
+    }
     CGContextRestoreGState(v->c);
 }
 
@@ -504,7 +533,8 @@ static CGBlendMode blend_of(int mode)
 }
 
 /* Set up the context for one draw with this paint: colour, stroke, blend, shadow. Returns false when nothing would show. */
-static bool paint_begin(CGContextRef c, const int32_t *p, bool *layered)
+/* area: user-space bounds of what the draw can touch (CGRectNull when not known); a colour filter's layer need be no bigger */
+static bool paint_begin(CGContextRef c, const int32_t *p, bool *layered, CGRect area)
 {
     *layered = false;
     if (p[P_XFER] == 2) return false;                               /* DST: leaves the destination as it is */
@@ -527,8 +557,14 @@ static bool paint_begin(CGContextRef c, const int32_t *p, bool *layered)
         CGColorRelease(sc);
     }
     if (p[P_CFMODE] >= 0) {
-        /* a colour filter: the draw goes into a layer, then the filter colour is laid over it with its mode */
-        CGContextBeginTransparencyLayer(c, NULL);
+        /* a colour filter: the draw goes into a layer, then the filter colour is laid over it with its mode. The layer covers
+           only what the draw can reach (and its shadow), not the whole clip: one offscreen of the screen's size per tinted icon
+           was most of a frame's drawing */
+        if (pf(p, P_SHRAD) > 0) area = CGRectNull;     /* a shadow is laid in device space: the layer stays the clip's */
+        if (!CGRectIsNull(area) && !CGRectIsInfinite(area)) area = CGRectInset(area, -2, -2);
+        if (pr_on()) { g_pr_cflayers++; g_pr_cfpx += (uint64_t)pr_area(c, CGRectIsInfinite(area) ? CGRectNull : area); }
+        if (!CGRectIsNull(area) && !CGRectIsInfinite(area) && area.size.width > 0 && area.size.height > 0) CGContextBeginTransparencyLayerWithRect(c, area, NULL);
+        else CGContextBeginTransparencyLayer(c, NULL);
         *layered = true;
     } else CGContextSetBlendMode(c, blend_of(p[P_XFER]));
     return true;
@@ -583,12 +619,15 @@ static void clip_image(CGContextRef c, const void *ctx)
 static void draw_path(CGContextRef c, CGPathRef path, const int32_t *p, gshader *sh, bool even_odd)
 {
     bool layered;
-    if (!paint_begin(c, p, &layered)) return;
     int style = p[P_STYLE];
-    float alpha = (float)((uint32_t)p[P_COLOR] >> 24) / 255.0f;
-    struct path_clip pc = { path, even_odd, style };
     CGRect area = CGPathGetBoundingBox(path);
     area = CGRectInset(area, -pf(p, P_STROKE), -pf(p, P_STROKE));
+    /* a stroke's miter joins reach out up to miter x half its width */
+    float sw = pf(p, P_STROKE) > 0 ? pf(p, P_STROKE) : 1, mt = pf(p, P_MITER) > 1 ? pf(p, P_MITER) : 1;
+    CGRect reach = style != 0 ? CGRectInset(CGPathGetBoundingBox(path), -sw * mt - 1, -sw * mt - 1) : area;
+    if (!paint_begin(c, p, &layered, reach)) return;
+    float alpha = (float)((uint32_t)p[P_COLOR] >> 24) / 255.0f;
+    struct path_clip pc = { path, even_odd, style };
     if (sh) {
         CGContextSaveGState(c);
         CGContextAddPath(c, path);
@@ -796,6 +835,7 @@ static bool draw_line_masked(CGContextRef c, CTLineRef line, float x, float y, C
     if (t && (t->k[0] != T.a || t->k[1] != T.b || t->k[2] != T.c || t->k[3] != T.d || t->fx != fx || t->fy != fy || t->lum != lum)) {
         tmask_free(t); t = NULL;
     }
+    if (pr_on()) { if (t) g_pr_mask_kept++; else g_pr_mask_new++; }
     if (!t) {
         CGRect dr = CGRectApplyAffineTransform(area, T);
         dr = CGRectOffset(dr, -ix, -iy);
@@ -855,7 +895,14 @@ static void draw_line(gcanvas *v, CTLineRef line, float x, float y, const int32_
     else if (p[P_ALIGN] == 2) x -= w;
     CGContextRef c = v->c;
     bool layered;
-    if (paint_begin(c, p, &layered)) {
+    CGFloat asc0 = 0, desc0 = 0;
+    CTLineGetTypographicBounds(line, &asc0, &desc0, NULL);
+    float ts0 = pf(p, P_TEXTSIZE), lw0 = pf(p, P_STROKE) > ts0 / 24 ? pf(p, P_STROKE) : ts0 / 24;
+    float mg0 = ts0 / 2 + 2 + fabsf(pf(p, P_SKEWX)) * ts0 + lw0;
+    float sx0 = pf(p, P_SCALEX) > 1 ? pf(p, P_SCALEX) : 1;
+    /* what the glyphs can reach: past their advance and line (italics, accents), stretched by text scale-x */
+    CGRect reach = CGRectMake(x - mg0, y - (float)asc0 - mg0, w * sx0 + 2 * mg0, (float)(asc0 + desc0) + 2 * mg0);
+    if (paint_begin(c, p, &layered, reach)) {
         float sx = pf(p, P_SCALEX) > 0 ? pf(p, P_SCALEX) : 1, skew = pf(p, P_SKEWX);
         CGContextSetTextMatrix(c, CGAffineTransformMake(sx, 0, -skew, -1, 0, 0));
         int style = p[P_STYLE];
@@ -1458,7 +1505,7 @@ static void ex_image(gcanvas *v, CGImageRef full, float sl, float st, float sr, 
     CGImageRef img = whole ? full : CGImageCreateWithImageInRect(full, CGRectMake(sl, st, sr - sl, sb - st));
     CGContextRef c = v->c;
     bool layered;
-    if (img && paint_begin(c, q, &layered)) {
+    if (img && paint_begin(c, q, &layered, CGRectStandardize(CGRectMake(dl, dt, dr - dl, db - dt)))) {
         CGContextSetFillColorWithColor(c, CGColorGetConstantColor(kCGColorBlack));
         CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
         CGContextSaveGState(c);
@@ -1476,7 +1523,7 @@ static void ex_image_m(gcanvas *v, CGImageRef img, const float *m, const int32_t
     CGAffineTransform t = CGAffineTransformMake(m[0], m[3], m[1], m[4], m[2], m[5]);
     CGContextRef c = v->c;
     bool layered;
-    if (paint_begin(c, q, &layered)) {
+    if (paint_begin(c, q, &layered, CGRectApplyAffineTransform(CGRectMake(0, 0, bw, bh), t))) {
         CGContextSetAlpha(c, (float)((uint32_t)q[P_COLOR] >> 24) / 255.0f);
         CGContextSaveGState(c);
         CGContextConcatCTM(c, t);
@@ -1604,6 +1651,8 @@ static void dl_replay(gcanvas *v, const gdl *d)
             if (!CGRectIntersectsRect(cb, o->bb)) continue;      /* nothing of it would show */
         }
         if (o->kind < DL_COLOR || o->kind == DL_NODE) cbv = false;
+        bool pr = o->kind != DL_NODE && pr_on();
+        uint64_t t0 = pr ? pr_now() : 0;
         switch (o->kind) {
         case DL_SAVE: cv_save(v, false, 1, CGRectNull); break;
         case DL_LAYER: cv_save_mode(v, true, o->i / 255.0f, CGRectMake(o->f[0], o->f[1], o->f[2] - o->f[0], o->f[3] - o->f[1]), o->j); break;
@@ -1619,6 +1668,12 @@ static void dl_replay(gcanvas *v, const gdl *d)
         case DL_IMAGEM: ex_image_m(v, o->img, o->f, o->p); break;
         case DL_TEXT: draw_line(v, o->line, o->f[0], o->f[1], o->p, o->sh, &o->tm); break;
         case DL_NODE: node_draw(v, o->node); break;
+        }
+        if (pr) {
+            /* a layer's own begin and end are counted apart (cv_save_mode, cv_restore) and taken out here */
+            int k = o->kind == DL_COLOR ? PR_COLOR : o->kind == DL_RECT ? PR_RECT : o->kind == DL_PATH ? PR_PATH : o->kind == DL_IMAGE ? PR_IMAGE
+                  : o->kind == DL_IMAGEM ? PR_IMAGEM : o->kind == DL_TEXT ? PR_TEXT : o->kind >= DL_MATRIX ? PR_CLIP : -1;
+            if (k >= 0) g_pr_ns[k] += pr_now() - t0;
         }
     }
     while (v->depth > base) cv_restore(v);
@@ -1639,6 +1694,8 @@ static void node_draw_fx(gcanvas *v, gnode *n, float alpha)
     dl_replay(o, n->dl);
     cv_free(o);
     float dx = 0, dy = 0;
+    bool pr = pr_on();
+    uint64_t t0 = pr ? pr_now() : 0;
     fx_apply(n->fx, n->fx_bm, &dx, &dy, 0);
     CGImageRef img = bm_image(n->fx_bm);
     if (!img) return;
@@ -1651,6 +1708,7 @@ static void node_draw_fx(gcanvas *v, gnode *n, float alpha)
     CGContextDrawImage(c, CGRectMake(0, 0, w, h), img);
     CGContextRestoreGState(c);
     CGImageRelease(img);
+    if (pr) g_pr_ns[PR_FX] += pr_now() - t0;
 }
 static void node_draw(gcanvas *v, gnode *n)
 {
@@ -2440,9 +2498,34 @@ static struct {
 } S = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 /* husk.Native.present(long bitmap): the window's views, drawn; the GL thread puts them on screen. */
+size_t tl_dvm_gfx_report(char *buf, size_t n, double frames);
+static void pr_report(void)
+{
+    static uint64_t t_last, frames;
+    uint64_t now = pr_now();
+    frames++;
+    if (!t_last) { t_last = now; frames = 0; memset(g_pr_ns, 0, sizeof(g_pr_ns)); return; }
+    if (now - t_last < 2000000000ull || !frames) return;
+    double f = (double)frames, ms = 1e6;
+    static const char *names[PR_N] = { "drawColor", "rects", "paths", "bitmaps", "bitmaps(matrix)", "text", "clip/matrix", "layer begin", "layer end", "effects (blur...)" };
+    char b[1024]; size_t o = 0;
+    for (int i = 0; i < PR_N; i++) o += (size_t)snprintf(b + o, sizeof(b) - o, "%s%s %.1f", i ? ", " : "", names[i], g_pr_ns[i] / f / ms);
+    tl_log_line("DrawTime per frame ms: %s | layers %.1f/frame (%.2f screens of pixels), tinted draws %.1f/frame (%.2f screens) | text masks made %.1f, kept %.1f /frame",
+                b, g_pr_layers / f, g_pr_layerpx / f / ((double)S.w * S.h + 1), g_pr_cflayers / f, g_pr_cfpx / f / ((double)S.w * S.h + 1),
+                g_pr_mask_new / f, g_pr_mask_kept / f);
+    char nb[1024];
+    tl_dvm_gfx_report(nb, sizeof(nb), f);
+    tl_log_line("DrawTime natives per frame ms: %s", nb);
+    memset(g_pr_ns, 0, sizeof(g_pr_ns));
+    g_pr_layers = g_pr_layerpx = g_pr_cflayers = g_pr_cfpx = g_pr_mask_new = g_pr_mask_kept = 0;
+    t_last = now; frames = 0;
+}
+
 NAT(G_present)
 {
     (void)self; (void)ret;
+    if (!g_ui_known) { g_ui_thread = pthread_self(); g_ui_known = true; }
+    pr_report();
     gbitmap *b = H(gbitmap, 0);
     if (!b) { atomic_store(&S.any, false); atomic_store(&S.fresh, true); return true; }
     pthread_mutex_lock(&S.lock);

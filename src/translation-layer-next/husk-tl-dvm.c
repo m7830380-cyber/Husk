@@ -4,6 +4,7 @@
 #include "husk-tl-dvm-internal.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,6 +45,15 @@ static int32_t sleb(const uint8_t **pp)
     do { b = *p++; r |= (int32_t)(b & 0x7f) << s; s += 7; } while ((b & 0x80) && s < 35);
     if (s < 32 && (b & 0x40)) r |= -(1 << s);
     *pp = p; return r;
+}
+
+/* husk.Gfx's natives, each with its own time: the frame-time log's "natives per frame" line (tl_dvm_gfx_report) */
+static dvm_method *g_gfx_timed[512];
+static _Atomic int g_gfx_ntimed;
+static void gfx_timed_add(dvm_method *m)
+{
+    int i = atomic_fetch_add(&g_gfx_ntimed, 1);
+    if (i < 512) g_gfx_timed[i] = m;
 }
 
 static const char *dex_str(const dvm_dex *d, uint32_t idx)
@@ -514,7 +524,7 @@ static bool attach(tl_jclass *jc)
                     m->ninsns = rd32(ci + 12);
                     m->insns = (const uint16_t *)(ci + 16);
                 }
-                if (m->flags & 0x100 /* native */) { m->intrinsic = dvm_intrinsic(name, m->name, m->sig); m->timed = m->intrinsic && !strcmp(name, "husk/Gfx"); }
+                if (m->flags & 0x100 /* native */) { m->intrinsic = dvm_intrinsic(name, m->name, m->sig); m->timed = m->intrinsic && !strcmp(name, "husk/Gfx"); if (m->timed) gfx_timed_add(m); }
                 else { dvm_native_fn dvm_fast_path(const char *, const char *, const char *); m->intrinsic = dvm_fast_path(name, m->name, m->sig); }
             }
         }
@@ -1075,6 +1085,28 @@ bool dvm_call(dvm_method *m, jobj *self, const jvalue *params, jvalue *ret)
 
 /* Time this thread spent in husk.Gfx's natives (drawing, text, the screen's hand-over), for the frame-time log */
 static _Thread_local uint64_t t_gfx_ns;
+size_t tl_dvm_gfx_report(char *buf, size_t n, double frames)
+{
+    if (!buf || !n) return 0;
+    buf[0] = 0;
+    int cnt = atomic_load(&g_gfx_ntimed);
+    if (cnt > 512) cnt = 512;
+    size_t o = 0;
+    /* the 10 that took longest, in order, then reset */
+    for (int shown = 0; shown < 10; shown++) {
+        dvm_method *best = NULL;
+        for (int i = 0; i < cnt; i++) {
+            dvm_method *m = g_gfx_timed[i];
+            if (m && m->prof_n && (!best || m->prof_ns > best->prof_ns)) best = m;
+        }
+        if (!best || best->prof_ns < 50000) break;
+        if (o < n) o += (size_t)snprintf(buf + o, n - o, "%s%s %.2f (%.0fx)", shown ? ", " : "", best->name, best->prof_ns / frames / 1e6, best->prof_n / frames);
+        best->prof_n = 0;                   /* not shown again this time */
+        best->prof_ns = 0;
+    }
+    for (int i = 0; i < cnt; i++) if (g_gfx_timed[i]) { g_gfx_timed[i]->prof_ns = 0; g_gfx_timed[i]->prof_n = 0; }
+    return o < n ? o : n - 1;
+}
 static _Thread_local int t_gfx_in;
 uint64_t tl_dvm_gfx_nanos(void) { return t_gfx_ns; }
 static uint64_t mono_ns(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec; }
@@ -1083,7 +1115,9 @@ static bool timed_intrinsic(dvm_method *m, jobj *self, const jvalue *params, jva
     if (t_gfx_in++) { bool ok = m->intrinsic(self, params, ret); t_gfx_in--; return ok; }
     uint64_t t0 = mono_ns();
     bool ok = m->intrinsic(self, params, ret);
-    t_gfx_ns += mono_ns() - t0;
+    uint64_t d = mono_ns() - t0;
+    t_gfx_ns += d;
+    m->prof_ns += d; m->prof_n++;
     t_gfx_in--;
     return ok;
 }

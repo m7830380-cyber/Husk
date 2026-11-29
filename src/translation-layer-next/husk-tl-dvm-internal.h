@@ -59,6 +59,8 @@ struct dvm_method {
     int nparams;
     dvm_native_fn intrinsic;        /* an ART-internal native, or NULL */
     bool timed;                     /* husk.Gfx's: its time is counted (tl_dvm_gfx_nanos), for the frame-time log */
+    uint64_t prof_ns;               /* and its own share, per native (tl_dvm_gfx_report) */
+    uint32_t prof_n;
     void *jni;                      /* a JNI native's address, once found */
     bool jni_looked;
     unsigned jni_gen;               /* tl_jni_natives_generation() when jni was looked up */
