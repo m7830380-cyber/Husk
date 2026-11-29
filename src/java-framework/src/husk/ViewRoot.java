@@ -356,6 +356,13 @@ public final class ViewRoot implements ViewParent {
             if (mView.findFocus() == null && mView instanceof ViewGroup) { /* the first focusable view takes focus when it asks; nothing forced */ }
         }
     }
+    /* The screen is drawn from a recording of the frame, on every core at once (Gfx.cvFrameBegin/End). Now and then the frame
+       is also drawn the plain way into a second bitmap and the two are compared: if the recorded one comes out different twice
+       running, the screen goes back to being drawn the plain way, and the log says so. */
+    private static boolean sBands = !"0".equals(System.getenv("TL_DRAW_BANDS"));
+    private static int sFrameNo, sBadChecks;
+    private static Bitmap sCheck;
+    private static Canvas sCheckCanvas;
     private static void drawAll(ArrayList<ViewRoot> roots) {
         int sw = screenW(), sh = screenH();
         if (sScreen == null || sScreen.getWidth() != sw || sScreen.getHeight() != sh) {
@@ -364,34 +371,41 @@ public final class ViewRoot implements ViewParent {
             sCanvas = new Canvas(sScreen);
             sCanvas.huskSetHardwareAccelerated(true);
         }
+        int n = ++sFrameNo;
+        boolean check = sBands && (n == 5 || n == 20 || n == 60 || n % 120 == 0);
+        if (check) {
+            if (sCheck == null || sCheck.getWidth() != sw || sCheck.getHeight() != sh) {
+                if (sCheckCanvas != null) sCheckCanvas.huskRelease();
+                sCheck = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888);
+                sCheckCanvas = new Canvas(sCheck);
+                sCheckCanvas.huskSetHardwareAccelerated(true);
+            }
+            sCheck.eraseColor(0);
+            drawWindows(roots, sCheckCanvas, sw, sh);
+        }
         sScreen.eraseColor(0);
         int gen = sScreen.getGenerationId();
-        Paint dim = null;
-        boolean drew = false;
+        boolean drew;
         long cv = sCanvas.huskNative();
-        Gfx.cvFrameBegin(cv);   // the frame is kept, then drawn on every core (cvFrameEnd)
+        if (sBands) Gfx.cvFrameBegin(cv);   // the frame is kept, then drawn on every core (cvFrameEnd)
         try {
-        for (ViewRoot r : roots) {
-            if (r.mRemoved || r.mView.getVisibility() != View.VISIBLE) continue;
-            if ((r.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && r.mLp.dimAmount > 0) {
-                if (dim == null) dim = new Paint();
-                dim.setColor(Color.argb(Math.round(Math.min(1, r.mLp.dimAmount) * 0.6f * 255), 0, 0, 0));
-                sCanvas.drawRect(0, 0, sw, sh, dim);
-            }
-            int save = sCanvas.save();
-            sCanvas.translate(r.mX, r.mY);
-            sCanvas.clipRect(0, 0, r.mW, r.mH);
-            if (r.mLp.alpha < 1f) sCanvas.saveLayerAlpha(0, 0, r.mW, r.mH, Math.round(r.mLp.alpha * 255));
-            drew = true;
-            try {
-                r.mView.draw(sCanvas);
-            } catch (RuntimeException e) {
-                android.util.Log.e("ViewRoot", "drawing the window threw", e);
-            }
-            sCanvas.restoreToCount(save);
-        }
+            drew = drawWindows(roots, sCanvas, sw, sh);
         } finally {
-            Gfx.cvFrameEnd(cv);
+            if (sBands) Gfx.cvFrameEnd(cv);
+        }
+        if (check) {
+            int diff = Gfx.bmDiff(sScreen.huskNative(), sCheck.huskNative());
+            boolean bad = diff > sw * sh / 100;
+            sBadChecks = bad ? sBadChecks + 1 : 0;
+            android.util.Log.d("DrawCheck", "frame " + n + ": the recorded frame and the plain one differ in " + diff + " of " + (sw * sh) + " pixels" + (bad ? " (too many)" : ""));
+            if (bad) {
+                /* this frame is shown as the plain drawing had it */
+                Gfx.bmCopyPixels(sCheck.huskNative(), sScreen.huskNative());
+                if (sBadChecks >= 2) {
+                    sBands = false;
+                    android.util.Log.w("DrawCheck", "the recorded frame keeps coming out different: the screen is drawn the plain way from now on");
+                }
+            }
         }
         // a window drawn counts even when its drawing left the generation alone (the screen must lose a closed dialog)
         boolean any = drew || sScreen.getGenerationId() != gen;
@@ -399,6 +413,30 @@ public final class ViewRoot implements ViewParent {
         if (any || sPresentedAny) Gfx.present(any ? sScreen.huskNative() : 0);
         sPresentNs = System.nanoTime() - tp;
         sPresentedAny = any;
+    }
+    private static boolean drawWindows(ArrayList<ViewRoot> roots, Canvas c, int sw, int sh) {
+        Paint dim = null;
+        boolean drew = false;
+        for (ViewRoot r : roots) {
+            if (r.mRemoved || r.mView.getVisibility() != View.VISIBLE) continue;
+            if ((r.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && r.mLp.dimAmount > 0) {
+                if (dim == null) dim = new Paint();
+                dim.setColor(Color.argb(Math.round(Math.min(1, r.mLp.dimAmount) * 0.6f * 255), 0, 0, 0));
+                c.drawRect(0, 0, sw, sh, dim);
+            }
+            int save = c.save();
+            c.translate(r.mX, r.mY);
+            c.clipRect(0, 0, r.mW, r.mH);
+            if (r.mLp.alpha < 1f) c.saveLayerAlpha(0, 0, r.mW, r.mH, Math.round(r.mLp.alpha * 255));
+            drew = true;
+            try {
+                r.mView.draw(c);
+            } catch (RuntimeException e) {
+                android.util.Log.e("ViewRoot", "drawing the window threw", e);
+            }
+            c.restoreToCount(save);
+        }
+        return drew;
     }
 
     // ---- input

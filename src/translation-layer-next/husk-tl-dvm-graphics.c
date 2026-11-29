@@ -1803,7 +1803,7 @@ NAT(G_cvSave)
 {
     (void)self;
     gcanvas *v = H(gcanvas, 0);
-    if (v && v->rec) { rec_push(v->rec); dl_add(v->rec, DL_SAVE); *ret = Ii(v->rec->depth + 1); return true; }
+    if (v && v->rec) { rec_push(v->rec); dl_add(v->rec, DL_SAVE); *ret = Ii(v->rec->depth); return true; }   /* the count before it, as Android's */
     *ret = Ii(v ? cv_save(v, false, 1, CGRectNull) : 1);
     return true;
 }
@@ -1816,7 +1816,7 @@ static int rec_layer(grec *r, CGRect b, int alpha, int mode)
         o->i = alpha; o->j = mode;
     }
     if (b.size.width > 0 && b.size.height > 0) rec_clip(r, b);
-    return r->depth + 1;
+    return r->depth;                /* the save count before it, what restoreToCount takes */
 }
 /* (long, l, t, r, b, int alpha) */
 NAT(G_cvSaveLayer)
@@ -2239,7 +2239,7 @@ NAT(G_cvFrameBegin)
 {
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0);
-    if (!v || v->rec || !v->bm || v->depth != 0 || !getenv("TL_DRAW_BANDS")) return true;   /* off: a frame drawn this way lost most of AyuGram's screen */
+    if (!v || v->rec || !v->bm || v->depth != 0) return true;
     grec *r = calloc(1, sizeof(*r));
     if (!r) return true;
     r->dl = calloc(1, sizeof(gdl));
@@ -2283,6 +2283,31 @@ NAT(G_cvFrameEnd)
         if (pr) { g_pr_bands_ns += pr_now() - t0; g_pr_bands_n += (uint64_t)nb; }
     }
     dl_free(d);
+    return true;
+}
+/* (long a, long b) -> the pixels that differ by more than 24 in a channel (the frame check, ViewRoot) */
+NAT(G_bmDiff)
+{
+    (void)self;
+    gbitmap *x = H(gbitmap, 0), *y = H(gbitmap, 1);
+    *ret = Ii(0);
+    if (!x || !y || x->w != y->w || x->h != y->h) return true;
+    int32_t n = 0;
+    for (int r = 0; r < x->h; r++) {
+        const uint8_t *p = x->px + (size_t)r * x->stride, *q = y->px + (size_t)r * y->stride;
+        if (!memcmp(p, q, (size_t)x->w * 4)) continue;
+        for (int k = 0; k < x->w * 4; k += 4)
+            if (abs(p[k] - q[k]) > 24 || abs(p[k + 1] - q[k + 1]) > 24 || abs(p[k + 2] - q[k + 2]) > 24 || abs(p[k + 3] - q[k + 3]) > 24) n++;
+    }
+    *ret = Ii(n);
+    return true;
+}
+NAT(G_bmCopyPixels)
+{
+    (void)self; (void)ret;
+    gbitmap *x = H(gbitmap, 0), *y = H(gbitmap, 1);
+    if (!x || !y || x->w != y->w || x->h != y->h) return true;
+    for (int r = 0; r < x->h; r++) memcpy(y->px + (size_t)r * y->stride, x->px + (size_t)r * x->stride, (size_t)x->w * 4);
     return true;
 }
 /* RenderEffect: (int kind, float a, float b, int tile or colour, int mode, long input, long input2, float[] matrix) -> long */
@@ -2702,6 +2727,7 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "cvRestoreTo", "(JI)V", G_cvRestoreTo },
     { "cvFrameBegin", "(J)V", G_cvFrameBegin },
     { "cvFrameEnd", "(J)V", G_cvFrameEnd },
+    { "bmDiff", "(JJ)I", G_bmDiff }, { "bmCopyPixels", "(JJ)V", G_bmCopyPixels },
     { "cvSaveCount", "(J)I", G_cvSaveCount },
     { "cvMatrix", "(J[FZ)V", G_cvMatrix },
     { "cvGetMatrix", "(J[F)V", G_cvGetMatrix },

@@ -24,6 +24,9 @@ public final class Gfx {
     public static native void cvRestoreTo(long cv, int count);
     public static native void cvFrameBegin(long cv);
     public static native void cvFrameEnd(long cv);
+    /** pixels of two same-sized bitmaps that differ by more than a little (antialiasing aside), and a copy of one into the other */
+    public static native int bmDiff(long a, long b);
+    public static native void bmCopyPixels(long from, long to);
     public static native int cvSaveCount(long cv);
     public static native void cvMatrix(long cv, float[] affine, boolean set);
     public static native void cvGetMatrix(long cv, float[] affine);
