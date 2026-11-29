@@ -22,6 +22,8 @@ public final class Gfx {
     public static native int cvSaveLayerMode(long cv, float l, float t, float r, float b, int alpha, int mode);
     public static native void cvRestore(long cv);
     public static native void cvRestoreTo(long cv, int count);
+    public static native void cvFrameBegin(long cv);
+    public static native void cvFrameEnd(long cv);
     public static native int cvSaveCount(long cv);
     public static native void cvMatrix(long cv, float[] affine, boolean set);
     public static native void cvGetMatrix(long cv, float[] affine);

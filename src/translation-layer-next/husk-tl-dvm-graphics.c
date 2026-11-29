@@ -15,6 +15,7 @@
 #include <CoreText/CoreText.h>
 #include <Accelerate/Accelerate.h>
 #include <ImageIO/ImageIO.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -23,6 +24,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "husk-tl-dvm-internal.h"
 #include "husk-tl-dvm-javaapp.h"
@@ -1128,7 +1130,17 @@ NAT(G_bmCopy)
 /* Run the shader over w x h pixels: pixel (x, y) is its main() at m * (x + 0.5, y + 0.5). The child content_idx, when there is
    content, reads those pixels (a RenderEffect's input: transparent outside them, filtered); the other children are what the app
    set (bitmaps, gradients). */
+static bool rt_run_locked(const gshader *s, const gbitmap *content, int content_idx, uint8_t *out, int w, int h, size_t stride, const float m[6]);
+/* one at a time: the pipeline is made on first use, and the screen is drawn in bands on several threads */
 static bool rt_run(const gshader *s, const gbitmap *content, int content_idx, uint8_t *out, int w, int h, size_t stride, const float m[6])
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    bool ok = rt_run_locked(s, content, content_idx, out, w, h, stride, m);
+    pthread_mutex_unlock(&lock);
+    return ok;
+}
+static bool rt_run_locked(const gshader *s, const gbitmap *content, int content_idx, uint8_t *out, int w, int h, size_t stride, const float m[6])
 {
     grt *rt = s ? s->rt : NULL;
     if (!rt || !rt->prog || !rt->prog->info || !rt->prog->info->msl) return false;
@@ -1283,7 +1295,8 @@ struct gnode {
     int layer_alpha, layer_mode;    /* the layer paint's */
     geffect *fx;
     gbitmap *fx_bm;                 /* the layer the effect is applied in, kept from frame to frame */
-    int drawing;                    /* a node drawn inside itself stops there */
+    uint64_t fx_frame;              /* the screen frame fx_bm was made for (drawn in bands, each band uses it) */
+    float fx_dx, fx_dy;             /* and the offset the effect gave it */
 };
 
 typedef struct grec {
@@ -1680,25 +1693,39 @@ static void dl_replay(gcanvas *v, const gdl *d)
     v->base = obase;
 }
 /* the node's content in a layer of its size, the effect applied to the layer, the layer drawn where the node is */
+/* Several bands of the screen can draw the same node at once: its layer is made once per frame, under this lock (recursive:
+   a node's content can hold another node with an effect) */
+static pthread_mutex_t g_fx_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
+static uint64_t g_frame_id;         /* non-zero while the screen's frame is drawn in bands */
 static void node_draw_fx(gcanvas *v, gnode *n, float alpha)
 {
     int w = (int)ceilf(n->w), h = (int)ceilf(n->h);
     if (w <= 0 || h <= 0) return;
     if ((int64_t)w * h > 4096 * 4096) { dl_replay(v, n->dl); return; }
-    if (!n->fx_bm || n->fx_bm->w != w || n->fx_bm->h != h) {
-        bm_free(n->fx_bm);
-        n->fx_bm = bm_new(w, h);
-        if (!n->fx_bm) return;
-    } else memset(n->fx_bm->px, 0, n->fx_bm->stride * (size_t)h);
-    gcanvas *o = cv_new(n->fx_bm);
-    dl_replay(o, n->dl);
-    cv_free(o);
-    float dx = 0, dy = 0;
+    pthread_mutex_lock(&g_fx_lock);
+    bool have = g_frame_id && n->fx_frame == g_frame_id && n->fx_bm && n->fx_bm->w == w && n->fx_bm->h == h;
+    if (!have) {
+        if (!n->fx_bm || n->fx_bm->w != w || n->fx_bm->h != h) {
+            bm_free(n->fx_bm);
+            n->fx_bm = bm_new(w, h);
+            if (!n->fx_bm) { pthread_mutex_unlock(&g_fx_lock); return; }
+        } else memset(n->fx_bm->px, 0, n->fx_bm->stride * (size_t)h);
+        gcanvas *o = cv_new(n->fx_bm);
+        dl_replay(o, n->dl);
+        cv_free(o);
+        bool pr = pr_on();
+        uint64_t t0 = pr ? pr_now() : 0;
+        n->fx_dx = 0; n->fx_dy = 0;
+        fx_apply(n->fx, n->fx_bm, &n->fx_dx, &n->fx_dy, 0);
+        n->fx_frame = g_frame_id;
+        if (pr) g_pr_ns[PR_FX] += pr_now() - t0;
+    }
+    CGImageRef img = bm_image(n->fx_bm);
+    float dx = n->fx_dx, dy = n->fx_dy;
+    pthread_mutex_unlock(&g_fx_lock);
+    if (!img) return;
     bool pr = pr_on();
     uint64_t t0 = pr ? pr_now() : 0;
-    fx_apply(n->fx, n->fx_bm, &dx, &dy, 0);
-    CGImageRef img = bm_image(n->fx_bm);
-    if (!img) return;
     CGContextRef c = v->c;
     CGContextSaveGState(c);
     CGContextSetAlpha(c, alpha);
@@ -1710,11 +1737,15 @@ static void node_draw_fx(gcanvas *v, gnode *n, float alpha)
     CGImageRelease(img);
     if (pr) g_pr_ns[PR_FX] += pr_now() - t0;
 }
+/* the nodes this thread is drawing: a node drawn inside itself stops there (per thread: bands draw the same node at once) */
+static _Thread_local gnode *t_drawing[64];
+static _Thread_local int t_ndrawing;
 static void node_draw(gcanvas *v, gnode *n)
 {
-    if (!n || !n->dl || n->alpha <= 0 || n->drawing) return;
+    if (!n || !n->dl || n->alpha <= 0 || t_ndrawing >= 64) return;
+    for (int i = 0; i < t_ndrawing; i++) if (t_drawing[i] == n) return;
     CGContextRef c = v->c;
-    n->drawing++;
+    t_drawing[t_ndrawing++] = n;
     cv_save(v, false, 1, CGRectNull);
     if (n->l != 0 || n->t != 0) CGContextTranslateCTM(c, n->l, n->t);
     if (!n->ident) CGContextConcatCTM(c, n->m);
@@ -1731,7 +1762,7 @@ static void node_draw(gcanvas *v, gnode *n)
         } else dl_replay(v, n->dl);
     }
     cv_restore(v);
-    n->drawing--;
+    t_ndrawing--;
 }
 
 /* ---- recording: what each Canvas call keeps */
@@ -1763,6 +1794,7 @@ NAT(G_cvFree)
 {
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0);
+    if (v && v->rec && v->bm) { rec_free(v->rec); v->rec = NULL; }    /* the screen's, freed while recording a frame */
     if (v && v->rec) { rec_free(v->rec); free(v); return true; }
     cv_free(v);
     return true;
@@ -2171,6 +2203,88 @@ NAT(G_rnDraw)
     node_draw(v, n);
     return true;
 }
+/* ---- the screen's frame. The window's views draw into a recording of the whole frame (as Android's do, for its render
+   thread); then the recording is drawn into the screen in horizontal bands, on every core at once. Each band is a context
+   over its own rows of the same pixels, clipped to them, with the same transform the screen has: each pixel is drawn by one
+   band, as it would have been by the one context (antialiasing, text and blending are worked out per pixel). The UI thread
+   waits for the bands, so what the frame drew from (bitmaps, nodes) does not change under them. */
+static uint64_t g_pr_bands_ns, g_pr_bands_n;
+static uint64_t g_frame_seq;
+struct band { gbitmap *bm; const gdl *d; int y0, y1; };
+static void band_draw(void *ctx, size_t i)
+{
+    struct band *b = &((struct band *)ctx)[i];
+    gbitmap *bm = b->bm;
+    int hb = b->y1 - b->y0;
+    if (hb <= 0) return;
+    CGContextRef c = CGBitmapContextCreate(bm->px + (size_t)b->y0 * bm->stride, (size_t)bm->w, (size_t)hb, 8, bm->stride, rgb(),
+                                           kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!c) return;
+    gcanvas cv;
+    memset(&cv, 0, sizeof(cv));
+    cv.bm = bm; cv.c = c;
+    CGContextSaveGState(c);
+    CGContextTranslateCTM(c, 0, hb);
+    CGContextScaleCTM(c, 1, -1);
+    CGContextTranslateCTM(c, 0, -b->y0);       /* the band's rows are where they are on the screen */
+    cv.base = CGContextGetCTM(c);
+    CGContextSetTextMatrix(c, CGAffineTransformMakeScale(1, -1));
+    dl_replay(&cv, b->d);
+    while (cv.depth > 0) cv_restore(&cv);
+    CGContextRestoreGState(c);
+    CGContextRelease(c);
+}
+/* (long canvas): the screen's canvas keeps what the frame draws, from here to cvFrameEnd */
+NAT(G_cvFrameBegin)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0);
+    if (!v || v->rec || !v->bm || v->depth != 0 || getenv("TL_DRAW_DIRECT")) return true;
+    grec *r = calloc(1, sizeof(*r));
+    if (!r) return true;
+    r->dl = calloc(1, sizeof(gdl));
+    if (!r->dl) { free(r); return true; }
+    r->m = CGAffineTransformIdentity;
+    r->clip = CGRectMake(0, 0, v->bm->w, v->bm->h);
+    v->rec = r;
+    return true;
+}
+/* (long canvas): the frame kept since cvFrameBegin, drawn into the screen's bitmap */
+NAT(G_cvFrameEnd)
+{
+    (void)self; (void)ret;
+    gcanvas *v = H(gcanvas, 0);
+    if (!v || !v->rec || !v->bm) return true;
+    grec *r = v->rec;
+    v->rec = NULL;
+    gdl *d = r->dl;
+    r->dl = NULL;
+    rec_free(r);
+    if (d && d->n) {
+        bool pr = pr_on();
+        uint64_t t0 = pr ? pr_now() : 0;
+        gbitmap *bm = v->bm;
+        /* more bands than cores, so a core done with an empty band takes another (most of a screen's drawing is in a part of it) */
+        static int ncpu;
+        if (!ncpu) { long k = sysconf(_SC_NPROCESSORS_ONLN); ncpu = k > 0 ? (int)k : 1; }
+        int nb = ncpu > 1 ? ncpu * 3 : 1;
+        if (nb > 64) nb = 64;
+        if (nb > bm->h / 16) nb = bm->h / 16 > 0 ? bm->h / 16 : 1;
+        struct band bands[64];
+        for (int i = 0; i < nb; i++) {
+            bands[i].bm = bm; bands[i].d = d;
+            bands[i].y0 = (int)((int64_t)bm->h * i / nb);
+            bands[i].y1 = (int)((int64_t)bm->h * (i + 1) / nb);
+        }
+        g_frame_id = ++g_frame_seq;
+        if (nb == 1) band_draw(bands, 0);
+        else dispatch_apply_f((size_t)nb, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), bands, band_draw);
+        g_frame_id = 0;
+        if (pr) { g_pr_bands_ns += pr_now() - t0; g_pr_bands_n += (uint64_t)nb; }
+    }
+    dl_free(d);
+    return true;
+}
 /* RenderEffect: (int kind, float a, float b, int tile or colour, int mode, long input, long input2, float[] matrix) -> long */
 NAT(G_fxNew)
 {
@@ -2516,6 +2630,9 @@ static void pr_report(void)
     char nb[1024];
     tl_dvm_gfx_report(nb, sizeof(nb), f);
     tl_log_line("DrawTime natives per frame ms: %s", nb);
+    if (g_pr_bands_n) tl_log_line("DrawTime screen drawn in %.0f bands at once: %.1f ms per frame (the times above are the UI thread's own bands)",
+                                  g_pr_bands_n / f, g_pr_bands_ns / f / ms);
+    g_pr_bands_ns = g_pr_bands_n = 0;
     memset(g_pr_ns, 0, sizeof(g_pr_ns));
     g_pr_layers = g_pr_layerpx = g_pr_cflayers = g_pr_cfpx = g_pr_mask_new = g_pr_mask_kept = 0;
     t_last = now; frames = 0;
@@ -2583,6 +2700,8 @@ static const struct { const char *name, *sig; dvm_native_fn fn; } k_gfx[] = {
     { "cvSaveLayer", "(JFFFFI)I", G_cvSaveLayer }, { "cvSaveLayerMode", "(JFFFFII)I", G_cvSaveLayerMode },
     { "cvRestore", "(J)V", G_cvRestore },
     { "cvRestoreTo", "(JI)V", G_cvRestoreTo },
+    { "cvFrameBegin", "(J)V", G_cvFrameBegin },
+    { "cvFrameEnd", "(J)V", G_cvFrameEnd },
     { "cvSaveCount", "(J)I", G_cvSaveCount },
     { "cvMatrix", "(J[FZ)V", G_cvMatrix },
     { "cvGetMatrix", "(J[F)V", G_cvGetMatrix },

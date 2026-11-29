@@ -368,6 +368,9 @@ public final class ViewRoot implements ViewParent {
         int gen = sScreen.getGenerationId();
         Paint dim = null;
         boolean drew = false;
+        long cv = sCanvas.huskNative();
+        Gfx.cvFrameBegin(cv);   // the frame is kept, then drawn on every core (cvFrameEnd)
+        try {
         for (ViewRoot r : roots) {
             if (r.mRemoved || r.mView.getVisibility() != View.VISIBLE) continue;
             if ((r.mLp.flags & WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0 && r.mLp.dimAmount > 0) {
@@ -386,6 +389,9 @@ public final class ViewRoot implements ViewParent {
                 android.util.Log.e("ViewRoot", "drawing the window threw", e);
             }
             sCanvas.restoreToCount(save);
+        }
+        } finally {
+            Gfx.cvFrameEnd(cv);
         }
         // a window drawn counts even when its drawing left the generation alone (the screen must lose a closed dialog)
         boolean any = drew || sScreen.getGenerationId() != gen;
