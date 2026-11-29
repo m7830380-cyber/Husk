@@ -2239,7 +2239,7 @@ NAT(G_cvFrameBegin)
 {
     (void)self; (void)ret;
     gcanvas *v = H(gcanvas, 0);
-    if (!v || v->rec || !v->bm || v->depth != 0 || getenv("TL_DRAW_DIRECT")) return true;
+    if (!v || v->rec || !v->bm || v->depth != 0 || !getenv("TL_DRAW_BANDS")) return true;   /* off: a frame drawn this way lost most of AyuGram's screen */
     grec *r = calloc(1, sizeof(*r));
     if (!r) return true;
     r->dl = calloc(1, sizeof(gdl));
