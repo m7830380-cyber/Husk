@@ -1040,8 +1040,8 @@ static void *gl_main(void *arg)
             makeCurrent(dpy, surf, surf, ui);
             int64_t tu = now_ns();
             if (any) ov_upload(&ov, px, fw, fh);
-            atomic_fetch_add(&g_gl_upload_ns, (uint64_t)(now_ns() - tu));
             else ov.tw = ov.th = 0;
+            atomic_fetch_add(&g_gl_upload_ns, (uint64_t)(now_ns() - tu));
             tl_ui_frame_done();
         }
         if (app) {
